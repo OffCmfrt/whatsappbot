@@ -1143,7 +1143,12 @@ function portalThreadView(t) {
         at: m.at || null,
         ask: !!m.ask,
         agentId: m.agentId || null,
-        internal: m.internal === true
+        internal: m.internal === true,
+        // Authoritative anchor for inline photos: the support_media ids stamped
+        // onto this entry when the message went out. The portal hydrates the
+        // matching rows and renders them inside this entry's bubble, exactly as
+        // the desk does, so a photo-only message is never an empty bubble.
+        mediaIds: Array.isArray(m.media_ids) ? m.media_ids.map(Number).filter(Boolean) : []
     }));
 }
 
@@ -1154,16 +1159,21 @@ function portalThreadView(t) {
 function portalAgentReplyPatch(t, opts = {}) {
     if (!t) return null;
     const text = String(opts.text || '').trim().slice(0, 5000);
-    if (!text) return null;
+    const mediaIds = (Array.isArray(opts.mediaIds) ? opts.mediaIds : []).map(Number).filter(Boolean);
+    // A photo-only reply is valid; only a reply with neither text nor media is not.
+    if (!text && !mediaIds.length) return null;
     const now = opts.now || Date.now();
     const thread = (t && Array.isArray(t.thread)) ? t.thread.slice() : [];
-    thread.push({ role: 'agent', text, at: now, agentId: opts.agentId || null });
+    const entry = { role: 'agent', text, at: now, agentId: opts.agentId || null };
+    if (mediaIds.length) entry.media_ids = mediaIds;
+    thread.push(entry);
     const patch = {
         thread,
         status: 'awaiting',
         updated_at: new Date(now).toISOString(),
         last_agent_at: new Date(now).toISOString()
     };
+    if (mediaIds.length) patch.has_images = true;
     if (!t.first_response_at) patch.first_response_at = new Date(now).toISOString();
     return patch;
 }

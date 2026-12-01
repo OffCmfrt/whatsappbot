@@ -788,6 +788,7 @@ async function loadTicketThread(ticketId, showLoading = true) {
         const data = await portalApi(`/portal/${portalSlug}/tickets/${encodeURIComponent(chat.ticket.id)}/thread`);
         if (!data.success) throw new Error(data.error || 'Failed to load thread');
         chat.entries = data.entries || [];
+        chat.media = data.media || [];
         chat.ticket.request = data.ticket || null;
         if (data.ticket && data.ticket.status) chat.ticket.status = data.ticket.status;
         chat.threadLoaded = true;
@@ -858,6 +859,60 @@ function renderThreadEntry(m) {
     </div>`;
 }
 
+// Anchor hydrated support_media rows onto the thread entries they belong to,
+// reproducing the desk's algorithm (desk.js issueAndConversationCard): entry
+// media_ids are authoritative, thread_entry_idx is the legacy fallback, and
+// anything left unclaimed belongs to the opening statement (the strip).
+function threadMediaByEntry(entries, mediaList) {
+    const anchored = (entries || []).map(() => []);
+    const byId = {};
+    (mediaList || []).forEach(md => { byId[md.id] = md; });
+    const claimed = {};
+    (entries || []).forEach((m, i) => {
+        (m.mediaIds || []).forEach(id => {
+            const md = byId[id];
+            if (md && !claimed[md.id]) { anchored[i].push(md); claimed[md.id] = true; }
+        });
+    });
+    (mediaList || []).forEach(md => {
+        if (claimed[md.id]) return;
+        const idx = md.thread_entry_idx;
+        if (idx != null && idx >= 0 && idx < anchored.length) {
+            anchored[idx].push(md); claimed[md.id] = true;
+        }
+    });
+    return { anchored, claimed };
+}
+
+// Map a publicView support_media row onto the attachment shape renderPhotoGroup
+// consumes, so a thread photo renders in the same bubble as the WhatsApp lane.
+function threadMediaToAttachment(md, role, at, caption) {
+    return {
+        id: md.id,
+        file_url: md.full_url,
+        thumbnail_url: md.thumb_url,
+        file_type: 'image',
+        width: md.width,
+        height: md.height,
+        direction: role === 'agent' ? 'outgoing' : 'incoming',
+        upload_status: md.upload_status,
+        delivery_status: md.delivery_status,
+        expired: md.expired,
+        created_at: at || md.created_at,
+        caption: caption || ''
+    };
+}
+
+// One thread entry: text-only entries keep the plain bubble; entries carrying
+// media render as a photo bubble whose caption is the message text (matching
+// the desk's combined bubble). Events never carry media.
+function renderThreadEntryWithMedia(m, mediaItems) {
+    if (m.role === 'event' || !mediaItems || !mediaItems.length) return renderThreadEntry(m);
+    const atts = mediaItems.map((md, idx) =>
+        threadMediaToAttachment(md, m.role, m.at, idx === 0 ? (m.text || '') : ''));
+    return renderPhotoGroup(atts);
+}
+
 function renderTicketThread(chat, isInitialLoad = true) {
     const container = document.getElementById('chatMessages');
     if (!container || !chat) return;
@@ -866,19 +921,32 @@ function renderTicketThread(chat, isInitialLoad = true) {
         return;
     }
     const entries = chat.entries || [];
+    const mediaList = chat.media || [];
+    // Reset the lightbox registry so photo tiles index into this thread only.
+    MEDIA_GROUPS = [];
+    const { anchored, claimed } = threadMediaByEntry(entries, mediaList);
     const body = entries.length
-        ? entries.map(renderThreadEntry).join('')
+        ? entries.map((m, i) => renderThreadEntryWithMedia(m, anchored[i])).join('')
         : '<div class="chat-loading" style="padding:24px;"><div class="sidebar-empty-text">No messages yet</div></div>';
-    const images = (chat.ticket.request && chat.ticket.request.images) || [];
-    container.innerHTML = threadRequestCard(chat.ticket.request) + body + threadAttachmentStrip(images);
+
+    // Anything already shown inline must not repeat in the attachments strip.
+    const shown = new Set();
+    anchored.forEach(list => list.forEach(md => {
+        if (md.full_url) shown.add(md.full_url);
+        if (md.thumb_url) shown.add(md.thumb_url);
+    }));
+    const requestImages = ((chat.ticket.request && chat.ticket.request.images) || []).filter(u => !shown.has(u));
+    const looseUrls = mediaList.filter(md => !claimed[md.id] && md.full_url && !shown.has(md.full_url)).map(md => md.full_url);
+    container.innerHTML = threadRequestCard(chat.ticket.request) + body + threadAttachmentStrip(requestImages.concat(looseUrls));
     if (isInitialLoad) container.scrollTop = container.scrollHeight;
 }
 
 // Reply into the thread. No WhatsApp send: the Help & Tickets tab the customer is
 // already reading is the delivery channel.
-async function sendTicketReply(chat, message) {
+async function sendTicketReply(chat, message, mediaIds) {
     const input = document.getElementById('chatInput');
     const container = document.getElementById('chatMessages');
+    mediaIds = Array.isArray(mediaIds) ? mediaIds : [];
     const msgDiv = document.createElement('div');
     msgDiv.className = 'chat-message agent';
     msgDiv.innerHTML = `<div class="msg-bubble"><div class="msg-content">${escapeHtml(message).replace(/\n/g, '<br>')}</div><div class="msg-meta"><span class="msg-type-badge">Reply</span><span class="msg-time">${formatTime(new Date().toISOString())}</span><span class="msg-status msg-status-sent">&#10003;</span></div></div>`;
@@ -887,11 +955,16 @@ async function sendTicketReply(chat, message) {
     if (input) { input.value = ''; input.style.height = 'auto'; }
 
     try {
-        const data = await portalApi(`/portal/${portalSlug}/tickets/${encodeURIComponent(chat.ticket.id)}/reply`, 'POST', { text: message });
+        const data = await portalApi(`/portal/${portalSlug}/tickets/${encodeURIComponent(chat.ticket.id)}/reply`, 'POST', { text: message, media_ids: mediaIds });
         if (!data.success) throw new Error(data.error || 'Failed to send reply');
         chat.entries = data.entries || chat.entries;
+        if (Array.isArray(data.media)) chat.media = data.media;
         chat.ticket.status = 'awaiting';
         if (chat.ticket.request) chat.ticket.request.status = 'awaiting';
+        // The chips are now part of the thread; clear the composer before redraw.
+        pendingMedia = [];
+        renderMediaPreview();
+        // Full re-render (not the optimistic bubble) so a sent photo shows inline.
         renderTicketThread(chat, true);
         loadTickets();
     } catch (error) {
@@ -1415,12 +1488,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // ── Media attachment handlers ──
     document.getElementById('attachImageBtn')?.addEventListener('click', () => {
-        const chat = activeChatId ? openChats.get(String(activeChatId)) : null;
-        if (chat && chat.ticket.threadMode === 'thread') {
-            // Media uploads ride the WhatsApp lane; a thread reply is text only.
-            showToast('Attachments are not available on Help & Tickets tickets', 'info');
-            return;
-        }
         document.getElementById('chatImageInput')?.click();
     });
     document.getElementById('chatImageInput')?.addEventListener('change', handleFileSelect);
@@ -1552,9 +1619,13 @@ function handleFileSelect(e) {
 async function startMediaUpload(m, file) {
     const chat = activeChatId ? openChats.get(String(activeChatId)) : null;
     const channel = (chat && chat.ticket.channel) || 'whatsapp';
+    // Thread tickets have no WhatsApp send-media lane, so bind the upload to the
+    // ticket up front; the reply endpoint then stamps its thread position.
+    const ticketRef = chat && chat.ticket.threadMode === 'thread'
+        ? ((chat.ticket.request && chat.ticket.request.ticket_number) || null) : null;
     m.status = 'pending'; m.progress = 0; renderMediaPreview();
     try {
-        const intent = await portalApi(`/portal/${portalSlug}/chat/media/intent`, 'POST', { channel });
+        const intent = await portalApi(`/portal/${portalSlug}/chat/media/intent`, 'POST', { channel, ticket_ref: ticketRef });
         m.media_id = intent.media_id; m.public_id = intent.public_id;
         await runMediaUpload(m, file, intent);
     } catch (e) {
@@ -1632,12 +1703,13 @@ sendMessage = async function() {
     // button already refuses a file on a thread chat; this is the belt-and-braces
     // guard for chips queued before the chat switched lanes.
     if (chat.ticket.threadMode === 'thread') {
-        if (pendingMedia.length) {
-            showToast('Attachments are not available on Help & Tickets tickets', 'info');
-            return;
-        }
-        if (!message) return;
-        await sendTicketReply(chat, message);
+        const ready = pendingMedia.filter((m) => m.status === 'uploaded' && m.media_id);
+        const busy = pendingMedia.filter((m) => m.status === 'uploading' || m.status === 'pending');
+        const failed = pendingMedia.filter((m) => m.status === 'failed');
+        if (!ready.length && !message) return;
+        if (busy.length) { showToast('Wait for the image uploads to finish', 'error'); return; }
+        if (ready.length && failed.length) { showToast('Remove or retry the failed images first', 'error'); return; }
+        await sendTicketReply(chat, message, ready.map((m) => m.media_id));
         return;
     }
 

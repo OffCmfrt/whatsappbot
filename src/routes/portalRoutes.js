@@ -717,6 +717,12 @@ router.get('/:slug/tickets/:id/thread', verifyPortalToken, async (req, res) => {
         }
 
         const images = await Support.listTicketImages(ticket.id);
+        // Inline thread photos live in the support_media lifecycle (anchored to
+        // entries by media_ids), not ticket_attachments, so hydrate them here the
+        // same way the desk detail endpoint does. Opening the thread is also the
+        // agent's 'seen' receipt for customer media.
+        const media = (await supportMedia.listForTicket(ticket.ticket_number)).map(supportMedia.publicView);
+        await supportMedia.markSeen(ticket.ticket_number, 'outgoing');
 
         res.json({
             success: true,
@@ -730,6 +736,7 @@ router.get('/:slug/tickets/:id/thread', verifyPortalToken, async (req, res) => {
                 created_at: ticket.created_at,
                 images
             },
+            media,
             entries: Support.portalThreadView(ticket)
         });
     } catch (error) {
@@ -747,13 +754,17 @@ router.post('/:slug/tickets/:id/reply', verifyPortalToken, async (req, res) => {
         // The portal composer posts { message }; { text } is the desk's spelling.
         const body = req.body || {};
         const text = String(body.text != null ? body.text : (body.message || '')).trim();
+        const mediaIds = Array.isArray(body.media_ids) ? body.media_ids.map(Number).filter(Boolean) : [];
 
         if (slug !== req.portal.slug) {
             return res.status(403).json({ error: 'Portal mismatch' });
         }
 
-        if (!text) {
+        if (!text && !mediaIds.length) {
             return res.status(400).json({ success: false, error: 'Reply text is required' });
+        }
+        if (mediaIds.length > supportMedia.MAX_PER_MESSAGE) {
+            return res.status(400).json({ success: false, error: `Only ${supportMedia.MAX_PER_MESSAGE} images per message` });
         }
         if (text.length > 5000) {
             return res.status(400).json({ success: false, error: 'Reply is too long (5000 characters max)' });
@@ -773,8 +784,10 @@ router.post('/:slug/tickets/:id/reply', verifyPortalToken, async (req, res) => {
             return res.status(403).json({ error: 'Ticket not found in this portal' });
         }
 
+        const entryIdx = Array.isArray(ticket.thread) ? ticket.thread.length : 0;
         const patch = Support.portalAgentReplyPatch(ticket, {
             text,
+            mediaIds,
             agentId: 'portal:' + slug,
             now: Date.now()
         });
@@ -785,6 +798,13 @@ router.post('/:slug/tickets/:id/reply', verifyPortalToken, async (req, res) => {
         const updated = await Support.updateTicket(ticket.id, patch);
         if (!updated) {
             return res.status(500).json({ success: false, error: 'Failed to save reply' });
+        }
+
+        // Bind the uploaded media to this ticket and stamp its thread position,
+        // mirroring the desk composer. attachToTicket (not attachToMessage) so
+        // ticket_ref is guaranteed for later listForTicket hydration.
+        if (mediaIds.length) {
+            await supportMedia.attachToTicket(mediaIds, { ticketRef: ticket.ticket_number, threadEntryIdx: entryIdx });
         }
 
         // Invalidate portal ticket cache
@@ -801,7 +821,10 @@ router.post('/:slug/tickets/:id/reply', verifyPortalToken, async (req, res) => {
             [countResult[0]?.count || 0, portals[0].id]
         );
 
-        res.json({ success: true, entries: Support.portalThreadView(updated) });
+        // Re-hydrate the whole ticket media so the client can render the just-sent
+        // photo inline without a separate thread fetch.
+        const replyMedia = (await supportMedia.listForTicket(ticket.ticket_number)).map(supportMedia.publicView);
+        res.json({ success: true, entries: Support.portalThreadView(updated), media: replyMedia });
     } catch (error) {
         console.error('Portal ticket reply error:', error);
         res.status(500).json({ success: false, error: 'Failed to send reply' });
