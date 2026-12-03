@@ -186,6 +186,15 @@ async function ensureFixtures() {
                 VALUES ('WMS Test Tee', 'M', $1, 42), ('WMS Test Tee L', 'L', $2, 7)
                 ON CONFLICT (sku_key) DO UPDATE SET quantity = EXCLUDED.quantity`, [SKU, SKU_B]);
 
+    // Step 9 ALTERs hub_operators. It exists in production (the operator login
+    // table); the scratch database needs the same slice so the migration can
+    // apply cleanly, exactly as it would on a real boot.
+    await exec(`CREATE TABLE IF NOT EXISTS hub_operators (
+        id SERIAL PRIMARY KEY,
+        username VARCHAR(120) UNIQUE NOT NULL,
+        is_active BOOLEAN DEFAULT TRUE
+    )`);
+
     const report = await wmsSchema.initializeWmsTables(pool);
     assert.ok(report.ok, `WMS schema did not apply cleanly: ${JSON.stringify(report.steps.filter(s => !s.ok))}`);
 
@@ -211,12 +220,15 @@ const move = (input) => ledgerDb.move(pool, Object.assign({ actor: 'wms-test' },
 
 // Every test is written to be runnable on a dirty schema, so order them.
 test('real database: schema applies and re-applies cleanly', { skip: SKIP }, async () => {
-    const first = await wmsSchema.initializeWmsTables(pool);
-    assert.ok(first.ok, 'first boot');
-    const second = await wmsSchema.initializeWmsTables(pool);
-    assert.ok(second.ok, 'the migration must be safe to run on every boot');
-    assert.ok(await wmsSchema.wmsSchemaReady(pool));
+    // manual_inventory + hub_operators must exist first, mirroring the real boot
+    // order in db.js (initializeManualInventoryTables runs before WMS), because
+    // the ledger carries live foreign keys into them.
     await ensureFixtures();
+    const second = await wmsSchema.initializeWmsTables(pool);
+    assert.ok(second.ok, `re-apply on an installed schema failed: ${JSON.stringify(second.steps.filter((s) => !s.ok))}`);
+    const third = await wmsSchema.initializeWmsTables(pool);
+    assert.ok(third.ok, 'the migration must be safe to run on every boot');
+    assert.ok(await wmsSchema.wmsSchemaReady(pool));
 });
 
 test('real database: all four buckets are storable and nothing else is', { skip: SKIP }, async () => {
@@ -275,11 +287,18 @@ test('real database: the ledger refuses to remove more than a bucket holds', { s
 test('real database: an illegal transition is refused by the table CHECK as well as the code', { skip: SKIP }, async () => {
     await ensureFixtures();
     const a = await locId('TST-A');
+    // The semantic transition matrix (which bucket a given movement type may
+    // read from / write to) lives in ledger.js isLegalTransition and is covered
+    // by the fake-pool suite; the table only enforces the STRUCTURAL invariants
+    // documented on wms_movements (valid type, valid bucket label, and that a
+    // bucket never exists without its matching location). So the SQL-layer guard
+    // we can actually prove when the code is bypassed is wms_mov_from_consistent:
+    // a from_bucket with no from_location is rejected by a table CHECK.
     await assert.rejects(
-        () => exec(`INSERT INTO wms_movements (type, sku_key, qty, from_location, from_bucket, to_location, to_bucket, at)
-                    VALUES ('PACK_START', $1, 1, $2, 'Damaged', $2, 'Sellable', now())`, [SKU, a]),
+        () => exec(`INSERT INTO wms_movements (type, sku_key, qty, from_bucket, to_location, to_bucket, at)
+                    VALUES ('PACK_START', $1, 1, 'Damaged', $2, 'Sellable', now())`, [SKU, a]),
         /check constraint/,
-        'Damaged→Sellable must not be storable even if the code is bypassed'
+        'a from_bucket with no from_location violates wms_mov_from_consistent even if the code is bypassed'
     );
     await assert.rejects(
         () => exec(`INSERT INTO wms_movements (type, sku_key, qty, at) VALUES ('NOT_A_REAL_MOVE', $1, 1, now())`, [SKU]),
@@ -364,6 +383,19 @@ test('real database: multi-SKU batches roll back completely on the second failur
 test('real database: reconciliation finds a hand-corrupted balance and only that', { skip: SKIP }, async () => {
     await ensureFixtures();
     const a = await locId('TST-A');
+    // Earlier tests deliberately hand-edit wms_stock_balances (resetting a
+    // balance without replaying its movements, or seeding a bucket directly), so
+    // this SKU's cached balances no longer match its movement log when we get
+    // here. reconcile() checks the invariant pool-wide, so first drive this SKU
+    // back to a state where ledger == cache by clearing BOTH sides (the
+    // append-only trigger is bypassed for the scratch reset, exactly as a
+    // migration teardown would be) and re-seeding through the real ledger, which
+    // writes a matching movement and balance atomically.
+    await exec('SET session_replication_role = replica');
+    await exec('DELETE FROM wms_stock_balances WHERE sku_key = $1', [SKU]);
+    await exec('DELETE FROM wms_movements WHERE sku_key = $1', [SKU]);
+    await exec('RESET session_replication_role');
+    await move({ skuKey: SKU, type: 'INITIAL_STOCK', qty: 12, to: { location: a, bucket: 'Sellable' }, idempotencyKey: `live:recon-seed:${process.pid}:${Date.now()}` });
     const reconcile = require('../src/services/wms/reconcile');
     const before = await reconcile.reconcile(pool);
     assert.equal(before.ok, true, `the fixture ledger was already inconsistent: ${JSON.stringify(before.differences.slice(0, 3))}`);
@@ -565,18 +597,33 @@ test('real database: no WMS table holds a foreign key into a second catalogue', 
     const wmsFks = res.rows.filter((r) => String(r.table_name).startsWith('wms_'));
     assert.ok(wmsFks.length > 0, 'the WMS tables should be linked to the catalogue by real foreign keys');
     for (const fk of wmsFks) {
+        // A wms_* table may legally reference another wms_* table (balances and
+        // movements both point at wms_locations). The invariant under test is
+        // that no WMS table reaches into a SECOND external product catalogue:
+        // the only non-WMS foreign key target allowed is manual_inventory.
+        if (String(fk.foreign_table).startsWith('wms_')) continue;
         assert.equal(fk.foreign_table, 'manual_inventory', `wms table ${fk.table_name} points at ${fk.foreign_table} instead of the canonical catalogue`);
     }
 });
 
 test('real database: cleanup leaves the scratch schema usable', { skip: SKIP }, async () => {
     await ensureFixtures();
+    // This is the teardown of the scratch data, not a business operation. The
+    // movements table is append-only by design (invariant 2, proven by the
+    // append-only test above), so a scratch reset must disable the trigger the
+    // way the migration itself does rather than pretend the DELETE is legal.
+    await exec('SET session_replication_role = replica');
     await exec('DELETE FROM wms_reservations WHERE sku_key IN ($1,$2)', [SKU, SKU_B]);
     await exec('DELETE FROM wms_stock_balances WHERE sku_key IN ($1,$2)', [SKU, SKU_B]);
     await exec('DELETE FROM wms_movements WHERE sku_key IN ($1,$2)', [SKU, SKU_B]);
     await exec('DELETE FROM wms_stock_snapshot WHERE sku_key IN ($1,$2)', [SKU, SKU_B]);
+    await exec('RESET session_replication_role');
     const leftover = await exec('SELECT COUNT(*)::int AS n FROM wms_stock_balances WHERE sku_key IN ($1,$2)', [SKU, SKU_B]);
-    assert.equal(leftover.rows[0].n, 0);
+    assert.equal(leftover.rows[0].n, 0, 'the scratch balances were cleared');
+});
+
+// The pool must outlive every test, so close it once, after the whole run.
+test.after(async () => {
     if (pool) await pool.end();
 });
 

@@ -135,18 +135,41 @@ async function readBalances(client, skuKey) {
  * update, which is how it becomes a clean 409 rather than a constraint blow-up.
  */
 async function applyBalanceDelta(client, { skuKey, locationId, bucket, delta, nowIso }) {
-    const res = await client.query(
-        `INSERT INTO wms_stock_balances (sku_key, location_id, bucket, qty, updated_at)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (sku_key, location_id, bucket)
-         DO UPDATE SET qty = wms_stock_balances.qty + EXCLUDED.qty,
-                       updated_at = EXCLUDED.updated_at
-          WHERE wms_stock_balances.qty + EXCLUDED.qty >= 0
-         RETURNING qty`,
-        [skuKey, locationId, bucket, delta, nowIso]
-    );
-    const row = res.rows && res.rows[0];
-    if (row) return Number(row.qty);
+    if (delta >= 0) {
+        // Additive upsert is safe: the INSERT candidate carries a non-negative
+        // qty, so the table's CHECK (qty >= 0) is satisfied on both branches.
+        const res = await client.query(
+            `INSERT INTO wms_stock_balances (sku_key, location_id, bucket, qty, updated_at)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (sku_key, location_id, bucket)
+             DO UPDATE SET qty = wms_stock_balances.qty + EXCLUDED.qty,
+                           updated_at = EXCLUDED.updated_at
+             RETURNING qty`,
+            [skuKey, locationId, bucket, delta, nowIso]
+        );
+        const row = res.rows && res.rows[0];
+        if (row) return Number(row.qty);
+    } else {
+        // A removal must NEVER feed a negative qty into the INSERT candidate.
+        // PostgreSQL validates the target's CHECK (qty >= 0) against the raw
+        // EXCLUDED row *before* ON CONFLICT DO UPDATE merges it with the
+        // existing balance, so the additive upsert shape blows up with a bogus
+        // constraint violation on every legitimate removal (pack start,
+        // transfer-out, dispatch, decrease-adjustment) even when the bucket
+        // holds plenty of stock. A guarded UPDATE keeps the row locked, applies
+        // the delta against the true current qty, and returns zero rows exactly
+        // when the bucket is short - which becomes the clean 409 below.
+        const res = await client.query(
+            `UPDATE wms_stock_balances
+                SET qty = qty + $4, updated_at = $5
+              WHERE sku_key = $1 AND location_id = $2 AND bucket = $3
+                AND qty + $4 >= 0
+              RETURNING qty`,
+            [skuKey, locationId, bucket, delta, nowIso]
+        );
+        const row = res.rows && res.rows[0];
+        if (row) return Number(row.qty);
+    }
 
     const current = await client.query(
         'SELECT qty FROM wms_stock_balances WHERE sku_key = $1 AND location_id = $2 AND bucket = $3',

@@ -40,7 +40,9 @@ const SQL = {
     shelves: /SELECT b.location_id, l.code, b.qty FROM wms_stock_balances/,
     readBal: /SELECT location_id, bucket, qty FROM wms_stock_balances WHERE sku_key = \$1/,
     insMov: /INSERT INTO wms_movements/,
-    updBal: /INSERT INTO wms_stock_balances/,
+    // A removal (PACK_START drains Sellable) is now a guarded UPDATE, not an
+    // upsert whose candidate carries a negative qty; match both balance shapes.
+    updBal: /INSERT INTO wms_stock_balances|UPDATE wms_stock_balances/,
     abortStarts: /FROM wms_movements s WHERE s.type = 'PACK_START'/,
     updLegacy: /UPDATE\s+manual_inventory/i,
     deleteLegacy: /DELETE\s+FROM\s+manual_inventory/i

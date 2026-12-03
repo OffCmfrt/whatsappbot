@@ -35,7 +35,12 @@ const SQL = {
     readBal: /SELECT location_id, bucket, qty FROM wms_stock_balances WHERE sku_key = \$1/,
     balTotals: /SELECT bucket, COALESCE\(SUM\(qty\), 0\)::int AS qty FROM wms_stock_balances/,
     insMov: /INSERT INTO wms_movements/,
-    updBal: /INSERT INTO wms_stock_balances/,
+    // Both balance-write shapes: the additive INSERT ... ON CONFLICT upsert and
+    // the removal's guarded UPDATE (see applyBalanceDelta). A removal can no
+    // longer be an upsert whose candidate carries a negative qty, because
+    // PostgreSQL checks the table's CHECK (qty >= 0) against the raw EXCLUDED row
+    // before ON CONFLICT merges it, so every legitimate removal would fail.
+    updBal: /INSERT INTO wms_stock_balances|UPDATE wms_stock_balances/,
     insAudit: /INSERT INTO wms_audit/,
     updLegacy: /UPDATE\s+manual_inventory/i
 };
@@ -252,17 +257,32 @@ test('no ledger write ever touches the legacy quantity column', async () => {
     assert.equal(pool.issued(/INSERT INTO manual_inventory/i), 0);
 });
 
-test('the balance upsert writes a delta with a non-negative guard, not an absolute number', async () => {
-    const pool = createFakePool(stdHandlers([{ location_id: 1, bucket: 'Sellable', qty: 10 }]));
-    await ledgerDb.move(pool, {
+test('the balance write sends a delta with a non-negative guard, never an absolute qty', async () => {
+    // REMOVAL leg (RETURN_TO_MANUFACTURER drains Sellable): the engine must issue
+    // a guarded UPDATE, NOT an INSERT whose candidate carries a negative qty.
+    const remPool = createFakePool(stdHandlers([{ location_id: 1, bucket: 'Sellable', qty: 10 }]));
+    await ledgerDb.move(remPool, {
         skuKey: 'o197-black-m', type: 'RETURN_TO_MANUFACTURER', qty: 3,
         from: { location: 1, bucket: 'Sellable' }, to: null, idempotencyKey: 'wo:6'
     });
-    const sql = pool.containing(SQL.updBal)[0].sql;
-    assert.match(sql, /DO UPDATE SET qty = wms_stock_balances\.qty \+ EXCLUDED\.qty/);
-    assert.match(sql, /WHERE wms_stock_balances\.qty \+ EXCLUDED\.qty >= 0/);
+    const removal = remPool.containing(SQL.updBal)[0];
+    assert.match(removal.sql, /UPDATE wms_stock_balances SET qty = qty \+ \$4/);
+    assert.match(removal.sql, /AND qty \+ \$4 >= 0/);
+    assert.doesNotMatch(removal.sql, /INSERT INTO wms_stock_balances/);
     // The delta, not a JS-computed total, is what goes to the database.
-    assert.equal(pool.containing(SQL.updBal)[0].params[3], -3);
+    assert.equal(removal.params[3], -3);
+
+    // ADDITIVE leg (RETURN_IN fills QCHold): an INSERT ... ON CONFLICT upsert is
+    // safe here because the candidate qty is non-negative on both branches.
+    const addPool = createFakePool(stdHandlers([{ location_id: 3, bucket: 'QCHold', qty: 0 }]));
+    await ledgerDb.move(addPool, {
+        skuKey: 'o197-black-m', type: 'RETURN_IN', qty: 2,
+        from: null, to: { location: 3, bucket: 'QCHold' }, idempotencyKey: 'ret:6'
+    });
+    const addition = addPool.containing(SQL.updBal)[0];
+    assert.match(addition.sql, /INSERT INTO wms_stock_balances/);
+    assert.match(addition.sql, /ON CONFLICT \(sku_key, location_id, bucket\) DO UPDATE SET qty = wms_stock_balances\.qty \+ EXCLUDED\.qty/);
+    assert.equal(addition.params[3], 2);
 });
 
 test('the JavaScript pre-check refuses a short shelf before anything is appended', async () => {

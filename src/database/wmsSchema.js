@@ -25,7 +25,13 @@ const path = require('path');
 
 const SQL_FILE = path.join(__dirname, 'add_wms_ledger.sql');
 const STEP_MARKER = /^--\s*@@WMS_STEP@@\s*$/m;
-const TX_CONTROL = /^\s*(BEGIN|COMMIT)\s*;?\s*$/i;
+// Only a *statement-level* transaction-control line (BEGIN; / COMMIT;) is
+// stripped for the boot path. The trailing semicolon is load-bearing: the
+// append-only trigger functions in add_wms_ledger.sql open their plpgsql body
+// with a bare `BEGIN` on its own line. Stripping that leaves `RAISE` outside a
+// block, Postgres answers "syntax error at or near RAISE", and the boot loader
+// silently swallows it - so the append-only trigger never gets installed.
+const TX_CONTROL = /^\s*(BEGIN|COMMIT)\s*;\s*$/i;
 
 function readSql() {
     return fs.readFileSync(SQL_FILE, 'utf8');
