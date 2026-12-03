@@ -266,9 +266,21 @@ async function syncOrderToZoho(shopifyOrder, { repairMissingInvoice = false } = 
                     .reduce((s, sl) => s + (parseFloat(sl.price) || 0), 0));
                 const shopifyNet = r2(itemsGross - totalDiscounts + shipping);
         
-                const zohoNet = r2((freshInvoice.line_items || []).reduce((s, l) => {
-                    return s + (parseFloat(l.rate || 0) * parseFloat(l.quantity || 1)) - (parseFloat(l.discount || 0));
-                }, 0));
+                // Compare against Zoho's ACTUAL reported grand total, not a
+                // re-derivation from line rate/discount. With is_inclusive_tax
+                // Books subtracts a line discount from the PRE-TAX part of the
+                // inclusive rate and then re-taxes the result, so a ₹64.95
+                // discount on a 5% line lowers the total by ₹68.20 (discount +
+                // its own GST). Re-deriving Σ(rate×qty − discount) returns
+                // ₹1,234.05 — equal to the Shopify net — so the old check saw
+                // delta 0 and left the invoice ₹3.25 short (order #76375:
+                // Shopify ₹1,234.05, Zoho ₹1,230.80). Fall back to the
+                // re-derivation only if the response carries no `total`.
+                const zohoNet = (freshInvoice.total !== undefined && freshInvoice.total !== null)
+                    ? r2(freshInvoice.total)
+                    : r2((freshInvoice.line_items || []).reduce((s, l) => {
+                        return s + (parseFloat(l.rate || 0) * parseFloat(l.quantity || 1)) - (parseFloat(l.discount || 0));
+                    }, 0));
         
                 const delta = r2(shopifyNet - zohoNet);
         
