@@ -273,6 +273,13 @@ app.use('/api/admin', adminRoutes);
 const operatorRoutes = require('./src/routes/operatorRoutes');
 app.use('/api/admin', operatorRoutes);
 
+// OFFCOMFRT WMS Phase 1 — warehouse API (Inventory Control Tower upgrade).
+// Inherits the /api/admin limiter and auth middleware from the mount point.
+// Both feature flags ship OFF, so every write answers 503 WMS_LEDGER_DISABLED
+// and the ledger stays empty until an admin deliberately switches it on.
+const wmsRoutes = require('./src/routes/wmsRoutes');
+app.use('/api/admin/wms', wmsRoutes);
+
 // Support Portal Public API routes
 const portalRoutes = require('./src/routes/portalRoutes');
 app.use('/api/portal', portalRoutes);

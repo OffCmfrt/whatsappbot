@@ -1,0 +1,483 @@
+
+'use strict';
+
+/**
+ * OFFCOMFRT WMS — Phase 1 API.
+ *
+ * MOUNTED AT /api/admin/wms (server.js). Two consequences of that mount point,
+ * both verified against the existing code before this file was written:
+ *
+ *  1. adminLimiter (server.js: app.use('/api/admin', adminLimiter)) already covers
+ *     every route here. No second limiter — stacking them would halve the
+ *     effective budget of a warehouse scanner mid-shift.
+ *  2. permissionGate from src/middleware/auth.js is NOT reused. It matches on
+ *     req.path, which is relative to the router it was mounted on, and ends with
+ *     `if (!matched) return next(); // unmapped routes stay open`. Mounted here it
+ *     would match nothing and therefore allow everything. The gate below is
+ *     WMS-local and fails closed instead.
+ *
+ * Permissions: the hub scopes (shipped, ship_orders, inventory, …) decide whether
+ * an operator may reach an area at all; the dotted WMS verbs in
+ * src/services/wms/permissions.js decide the individual action. Both are checked.
+ *
+ * Reads work whether or not the ledger is enabled — that is the whole point of
+ * shadow mode. Writes require wms_ledger_enabled and answer 503 WMS_LEDGER_DISABLED
+ * while it is off, so a flag cannot be bypassed by a client. Nothing here writes
+ * manual_inventory.quantity.
+ *
+ * The router is built by a factory so the tests can inject a fake pool and a fake
+ * verifier and exercise the real HTTP behaviour (401/403/503/409) without a
+ * database. Requiring the module still exports a ready router for server.js.
+ */
+
+const express = require('express');
+
+const db = require('../database/db');
+const auth = require('../middleware/auth');
+const ledgerDb = require('../services/wms/ledger-db');
+const reservationsDb = require('../services/wms/reservations-db');
+const locationsDb = require('../services/wms/locations-db');
+const reconcile = require('../services/wms/reconcile');
+const settings = require('../services/wms/settings');
+const wmsPerms = require('../services/wms/permissions');
+const identity = require('../services/wms/identity');
+const wmsDb = require('../services/wms/wmsDb');
+
+const API_VERSION = 'wms-phase1';
+
+function createRouter(overrides = {}) {
+    const deps = Object.assign({
+        pool: db.pool,
+        verifyToken: auth.verifyToken,
+        hasPermission: auth.hasPermission,
+        logOperatorActivity: auth.logOperatorActivity,
+        ledgerDb,
+        reservationsDb,
+        locationsDb,
+        reconcile,
+        settings,
+        wmsPerms,
+        identity,
+        isMissingTable: wmsDb.isMissingTable
+    }, overrides);
+
+    const router = express.Router();
+
+    // ── error plumbing ─────────────────────────────────────────────────────
+
+    /**
+     * One shape for every failure. Database messages are logged, never returned —
+     * they carry table and constraint names that have no business reaching a
+     * browser console.
+     */
+    function fail(res, err, fallback = 'WMS request failed') {
+        const known = err && err.code && String(err.code).startsWith('WMS_');
+        const missing = deps.isMissingTable(err);
+        const status = known && Number.isInteger(err.status) ? err.status : (missing ? 503 : 500);
+        if (status >= 500) console.error('❌ WMS error:', err.message, err.code || '');
+        return res.status(status).json({
+            success: false,
+            error: known ? err.message : (missing
+                ? 'The WMS schema is not installed yet. Apply src/database/add_wms_ledger.sql.'
+                : fallback),
+            code: known ? err.code : (missing ? 'WMS_SCHEMA_MISSING' : 'WMS_INTERNAL')
+        });
+    }
+
+    function asyncRoute(handler) {
+        return (req, res) => Promise.resolve(handler(req, res)).catch((err) => fail(res, err));
+    }
+
+    function bodyOf(req) {
+        return req.body && typeof req.body === 'object' ? req.body : {};
+    }
+
+    // ── authentication and the WMS permission gate ─────────────────────────
+
+    router.use(deps.verifyToken);
+
+    // The operator JWT was minted before wms_role existed and carries no WMS claim,
+    // so the role is read from the row on every request. Revoking a warehouse
+    // account therefore takes effect immediately, not at the next login.
+    async function loadWmsIdentity(req) {
+        const admin = req.admin || {};
+        if (admin.role === 'admin') {
+            return { operatorId: null, username: admin.username || 'admin', wmsRole: 'admin', status: 'Active' };
+        }
+        if (!admin.operatorId) {
+            throw Object.assign(new Error('Operator identity missing from the session.'), { code: 'WMS_IDENTITY_REQUIRED', status: 401 });
+        }
+        const res = await deps.pool.query(
+            'SELECT id, username, wms_role, wms_status, is_active FROM hub_operators WHERE id = $1',
+            [admin.operatorId]
+        );
+        const row = res.rows && res.rows[0];
+        if (!row || row.is_active === false) {
+            throw Object.assign(new Error('This operator account is not active for the WMS.'), { code: 'WMS_ACCOUNT_INACTIVE', status: 403 });
+        }
+        return {
+            operatorId: Number(row.id),
+            username: row.username,
+            wmsRole: deps.wmsPerms.normalizeRole(row.wms_role),
+            status: row.wms_status || 'Active'
+        };
+    }
+
+    /**
+     * @param {string} permission dotted WMS verb, e.g. 'pack.orders'
+     * @param {object} [opts]     hub    = legacy hub scope also required
+     *                            ledger = require wms_ledger_enabled for this call
+     */
+    function wmsCan(permission, opts = {}) {
+        return async (req, res, next) => {
+            try {
+                req.wms = await loadWmsIdentity(req);
+                if (opts.hub && !deps.hasPermission(req.admin, opts.hub)) {
+                    return res.status(403).json({
+                        success: false,
+                        code: 'WMS_HUB_SCOPE_MISSING',
+                        error: `This section also needs the "${opts.hub}" area permission.`
+                    });
+                }
+                if (!deps.wmsPerms.roleHasPermission(req.wms.wmsRole, permission)) {
+                    return res.status(403).json({
+                        success: false,
+                        code: 'WMS_FORBIDDEN',
+                        error: `Your WMS role (${req.wms.wmsRole}) may not perform "${permission}".`
+                    });
+                }
+                req.wmsSettings = await deps.settings.loadSettings(deps.pool);
+                if (opts.ledger && req.wmsSettings.wms_ledger_enabled !== true) {
+                    return res.status(503).json({
+                        success: false,
+                        code: 'WMS_LEDGER_DISABLED',
+                        error: 'The WMS ledger is switched off, so no warehouse stock may be written. Ask an admin to enable it.'
+                    });
+                }
+                return next();
+            } catch (err) {
+                return fail(res, err, 'Could not check your WMS permissions.');
+            }
+        };
+    }
+
+    // ── meta ───────────────────────────────────────────────────────────────
+
+    /** Health/flag probe. Needs a login, no verb. */
+    router.get('/status', asyncRoute(async (req, res) => {
+        const s = await deps.settings.loadSettings(deps.pool, { fresh: true });
+        let schemaReady = true;
+        let schemaError = null;
+        try {
+            await deps.pool.query('SELECT 1 FROM wms_settings LIMIT 1');
+        } catch (err) {
+            schemaReady = false;
+            schemaError = deps.isMissingTable(err) ? 'tables missing' : 'unavailable';
+        }
+        res.json({
+            success: true,
+            version: API_VERSION,
+            schemaReady,
+            schemaError,
+            flags: {
+                wms_ledger_enabled: s.wms_ledger_enabled === true,
+                // Mirroring requires the ledger; a mirror of an empty ledger is noise.
+                wms_mirror_enabled: Boolean(s.wms_mirror_enabled && s.wms_ledger_enabled)
+            },
+            // Phase 1 promise, restated on the wire so no screen invents its own.
+            productionSafety: {
+                writesToManualInventory: false,
+                mirrorIsCompatibilityOnly: true,
+                cutoverRequiresSeparateApproval: true
+            },
+            settings: s
+        });
+    }));
+
+    router.get('/permissions/matrix', asyncRoute(async (req, res) => {
+        res.json({
+            success: true,
+            roles: deps.wmsPerms.ROLES,
+            roleLabels: deps.wmsPerms.ROLE_LABELS,
+            permissions: deps.wmsPerms.PERMISSIONS,
+            matrix: deps.wmsPerms.permissionMatrix(),
+            me: req.admin ? await loadWmsIdentity(req) : null
+        });
+    }));
+
+    router.get('/settings', wmsCan('config.edit'), asyncRoute(async (req, res) => {
+        res.json({ success: true, settings: req.wmsSettings, defaults: deps.settings.DEFAULTS });
+    }));
+
+    router.put('/settings/:key', wmsCan('config.edit'), asyncRoute(async (req, res) => {
+        const { value, kind, label, hint } = bodyOf(req);
+        const saved = await deps.settings.setSetting(deps.pool, {
+            key: req.params.key, value, kind, label, hint, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.setting.update', `${req.params.key}=${saved && saved.value}`);
+        res.json({ success: true, setting: saved });
+    }));
+
+    // ── stock reads ────────────────────────────────────────────────────────
+
+    /**
+     * Never cached. src/services/cache.js holds the Inventory Tower response for an
+     * hour; a warehouse screen showing an hour-old bin count sends packers to
+     * empty shelves. Every WMS read goes straight to the database.
+     */
+    router.get('/skus', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
+        const page = await deps.ledgerDb.getStockOverview(deps.pool, {
+            limit: req.query.limit,
+            offset: req.query.offset,
+            search: req.query.search,
+            buffer: req.wmsSettings.default_buffer,
+            onlyWithLedger: String(req.query.ledgerOnly) === 'true'
+        });
+        res.json({ success: true, count: page.rows.length, buffer: req.wmsSettings.default_buffer, items: page.rows });
+    }));
+
+    router.get('/skus/:skuKey', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
+        const skuKey = deps.identity.normalizeSkuKey(req.params.skuKey);
+        const reservations = await deps.reservationsDb.listActiveReservations(deps.pool, skuKey);
+        const reserved = reservations.reduce((t, r) => t + r.qty, 0);
+        const buffer = Number(req.wmsSettings.default_buffer);
+        const [skuId, view, locations] = await Promise.all([
+            deps.identity.resolveSkuId(deps.pool, skuKey),
+            deps.ledgerDb.getStockView(deps.pool, skuKey, { reserved, buffer }),
+            deps.ledgerDb.getLocationBalances(deps.pool, skuKey)
+        ]);
+        res.json({
+            success: true,
+            skuId,
+            skuKey,
+            reserved,
+            buffer,
+            reservations,
+            locations,
+            formulas: {
+                physical: 'Sellable + Packing + QCHold + Damaged',
+                available: 'Sellable − Reserved',
+                shopify: 'max(0, Available − Buffer)'
+            },
+            ...view
+        });
+    }));
+
+    router.get('/skus/:skuKey/ledger', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
+        const page = await deps.ledgerDb.getLedgerPage(deps.pool, deps.identity.normalizeSkuKey(req.params.skuKey), {
+            limit: req.query.limit, offset: req.query.offset, type: req.query.type,
+            actor: req.query.actor, ref: req.query.ref, from: req.query.from, to: req.query.to
+        });
+        res.json({ success: true, ...page });
+    }));
+
+    // ── locations ──────────────────────────────────────────────────────────
+
+    router.get('/locations', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
+        const items = await deps.locationsDb.listLocations(deps.pool, {
+            status: req.query.status || null,
+            kind: req.query.kind || null,
+            withStock: String(req.query.stock) !== 'false',
+            limit: req.query.limit
+        });
+        res.json({ success: true, count: items.length, items });
+    }));
+
+    router.get('/locations/:code', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, location: await deps.locationsDb.getLocation(deps.pool, req.params.code) });
+    }));
+
+    router.post('/locations', wmsCan('locations.edit', { ledger: true }), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        if (body.rack && body.shelfCount) {
+            const rack = await deps.locationsDb.createRack(deps.pool,
+                { rackNumber: body.rack, shelfCount: body.shelfCount }, { actor: req.wms.username });
+            deps.logOperatorActivity(req, 'wms.location.create_rack', `R${body.rack} × ${body.shelfCount}`);
+            return res.status(201).json({ success: true, rack });
+        }
+        const created = await deps.locationsDb.createLocation(deps.pool, body, { actor: req.wms.username });
+        deps.logOperatorActivity(req, 'wms.location.create', String(body.code || ''));
+        return res.status(created.created ? 201 : 200).json({ success: true, ...created });
+    }));
+
+    router.patch('/locations/:code/status', wmsCan('locations.edit', { ledger: true }), asyncRoute(async (req, res) => {
+        const location = await deps.locationsDb.setLocationStatus(deps.pool, req.params.code, {
+            status: bodyOf(req).status, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.location.status', `${req.params.code} → ${location.status}`);
+        res.json({ success: true, location });
+    }));
+
+    // ── movements ──────────────────────────────────────────────────────────
+
+    /**
+     * The direct ledger verb. Deliberately admin/supervisor only: the operational
+     * flows (receiving, packing, QC, transfer) record movements through their own
+     * endpoints, and this one exists for correcting a known mistake.
+     */
+    router.post('/ledger/move', wmsCan('ledger.move', { ledger: true }), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.ledgerDb.move(deps.pool, {
+            skuKey: body.skuKey,
+            type: body.type,
+            qty: body.qty,
+            from: body.from || null,
+            to: body.to || null,
+            refType: body.refType || 'Manual',
+            ref: body.ref || null,
+            reason: body.reason,
+            actor: req.wms.username,
+            actorRole: req.wms.wmsRole,
+            ip: (req.headers['x-forwarded-for'] || req.ip || '').toString().split(',')[0].trim(),
+            idempotencyKey: body.idempotencyKey
+        });
+        deps.logOperatorActivity(req, 'wms.ledger.move', `${body.type} ${body.qty} ${body.skuKey}`);
+        res.status(result.replayed ? 200 : 201).json({
+            success: true, replayed: result.replayed,
+            movement: result.movement, totals: result.totals, changed: result.changed
+        });
+    }));
+
+    router.get('/ledger/reconcile', wmsCan('audit.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...(await deps.reconcile.reconcile(deps.pool, { limit: req.query.limit })) });
+    }));
+
+    /**
+     * Read-only opening-balance comparison against legacy manual_inventory.
+     * This is the evidence a cutover decision has to be made on — see
+     * docs/WMS_PHASE1_BASELINE.md.
+     */
+    router.get('/ledger/baseline', wmsCan('reports.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...(await deps.ledgerDb.openingBaseline(deps.pool, { limit: req.query.limit })) });
+    }));
+
+    /**
+     * Seed Sellable from legacy quantities. Dry run unless `dryRun:false` AND the
+     * exact acknowledgement string are supplied, and the ledger flag must be on too.
+     * Each seed row is idempotent per (sku, location), so a rerun is a no-op.
+     */
+    router.post('/ledger/seed-opening', wmsCan('adjustment.approve', { ledger: true }), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.ledgerDb.seedOpeningSellable(deps.pool, {
+            dryRun: body.dryRun !== false,
+            acknowledge: body.acknowledge,
+            locationCode: body.locationCode,
+            limit: body.limit,
+            actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.ledger.seed_opening',
+            result.dryRun ? 'dry run' : `seeded ${result.written}`);
+        res.json({ success: true, ...result });
+    }));
+
+    // ── reservations and the packing lifecycle ─────────────────────────────
+
+    router.post('/reservations', wmsCan('orders.create_manual', { ledger: true }), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.reservationsDb.reserveOrder(deps.pool, {
+            orderRef: body.orderRef, source: body.source || null, items: body.items, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.reservation.create', String(body.orderRef || ''));
+        res.status(201).json({ success: true, ...result });
+    }));
+
+    router.get('/reservations/active', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
+        if (!req.query.sku) {
+            throw Object.assign(new Error('The sku query parameter is required.'), { code: 'WMS_BAD_REQUEST', status: 422 });
+        }
+        const skuKey = deps.identity.normalizeSkuKey(req.query.sku);
+        const items = await deps.reservationsDb.listActiveReservations(deps.pool, skuKey);
+        res.json({ success: true, skuKey, reserved: items.reduce((t, r) => t + r.qty, 0), items });
+    }));
+
+    /** Reservation consumed, Sellable → Packing. */
+    router.post('/reservations/pack-start', wmsCan('pack.orders', { ledger: true }), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.reservationsDb.startPacking(deps.pool, {
+            orderRef: body.orderRef, skuKey: body.skuKey, qty: body.qty,
+            packingLocationCode: body.packingLocationCode, reason: body.reason,
+            idempotencyKey: body.idempotencyKey, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.packing.start', `${body.orderRef} ${body.skuKey} ×${body.qty}`);
+        res.json({ success: true, ...result });
+    }));
+
+    /** Packing → outside the building; warehouse stock drops by the packed quantity. */
+    router.post('/reservations/pack-complete', wmsCan('pack.orders', { ledger: true }), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.reservationsDb.completePacking(deps.pool, {
+            orderRef: body.orderRef, skuKey: body.skuKey, qty: body.qty,
+            packingLocationCode: body.packingLocationCode, idempotencyKey: body.idempotencyKey,
+            actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.packing.complete', `${body.orderRef} ${body.skuKey} ×${body.qty}`);
+        res.json({ success: true, ...result });
+    }));
+
+    /** Return packed units to the exact shelves they came from. */
+    router.post('/reservations/abort', wmsCan('pack.supervise', { ledger: true }), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.reservationsDb.abortPacking(deps.pool, {
+            orderRef: body.orderRef, skuKey: body.skuKey || null, reason: body.reason, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.packing.abort', String(body.orderRef || ''));
+        res.json({ success: true, ...result });
+    }));
+
+    /** Cancellation before packing: release the reservation, move no stock. */
+    router.post('/reservations/cancel', wmsCan('pack.orders', { ledger: true }), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.reservationsDb.cancelOrder(deps.pool, {
+            orderRef: body.orderRef, skuKey: body.skuKey || null, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.reservation.release', String(body.orderRef || ''));
+        res.json({ success: true, ...result });
+    }));
+
+    // ── shadow mode ────────────────────────────────────────────────────────
+
+    /**
+     * Recompute the Shopify number from the four buckets and store it beside the
+     * legacy number. Writes wms_stock_snapshot only — never manual_inventory.
+     */
+    router.post('/shadow/snapshot', wmsCan('reports.view', { ledger: true }), asyncRoute(async (req, res) => {
+        const result = await deps.reconcile.computeShadowSnapshot(deps.pool, {
+            defaultBuffer: req.wmsSettings.default_buffer, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.shadow.snapshot', `${result.skus} skus, ${result.diverging} diverging`);
+        res.json({ success: true, ...result });
+    }));
+
+    router.get('/shadow/divergences', wmsCan('reports.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...(await deps.reconcile.getShadowDivergences(deps.pool, { limit: req.query.limit })) });
+    }));
+
+    router.get('/shadow/reservations', wmsCan('reports.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...(await deps.reconcile.reconcileReservations(deps.pool, { staleHours: req.query.staleHours })) });
+    }));
+
+    router.get(['/', '/health'], asyncRoute(async (req, res) => {
+        res.json({ success: true, version: API_VERSION, endpoints: describeRoutes(router) });
+    }));
+
+    return router;
+}
+
+/** Route table, so the UI and the tests can see what actually exists. */
+function describeRoutes(router) {
+    const out = [];
+    for (const layer of router.stack || []) {
+        if (!layer.route) continue;
+        for (const method of Object.keys(layer.route.methods)) {
+            out.push(`${method.toUpperCase()} /api/admin/wms${layer.route.path}`);
+        }
+    }
+    return out;
+}
+
+const defaultRouter = createRouter();
+defaultRouter.createRouter = createRouter;
+defaultRouter.describeRoutes = describeRoutes;
+defaultRouter.API_VERSION = API_VERSION;
+
+module.exports = defaultRouter;
