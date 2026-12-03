@@ -6,6 +6,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const sync = require('../src/services/shopifyInventorySync');
+const dupGuard = require('../src/services/inventoryDupGuard');
 const shoppersInventory = require('../src/services/shoppersInventoryService');
 
 /* ───────────────────────── fixtures ───────────────────────── */
@@ -39,13 +40,14 @@ function hubRows() {
 
 const findRow = (plan, skuKey) => plan.rows.find(r => r.sku_key === skuKey);
 
-function fakeDb(existingRows = []) {
+function fakeDb(existingRows = [], allHubRows = []) {
     const executed = [];
     return {
         executed,
         async query(sql, params = []) {
             executed.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params });
             if (/^SELECT sku_key, quantity FROM manual_inventory/.test(executed[executed.length - 1].sql)) return existingRows;
+            if (/^SELECT sku_key, product_name, size, quantity, updated_at FROM manual_inventory/.test(executed[executed.length - 1].sql)) return allHubRows;
             if (/INSERT INTO shopify_inventory_sync_runs/.test(executed[executed.length - 1].sql)) return [{ id: 7 }];
             return [];
         },
@@ -189,8 +191,70 @@ test('pull apply records per-row failures and keeps the ledger clean', async () 
 test('pull apply with empty selection is a no-op', async () => {
     const db = fakeDb();
     const res = await sync.applyPullPlan(db, []);
-    assert.deepEqual(res, { added: 0, updated: 0, skipped: 0, unitsDelta: 0, failures: [] });
+    assert.deepEqual(res, { added: 0, updated: 0, skipped: 0, unitsDelta: 0, failures: [], blocked_duplicates: 0, blocked: [] });
     assert.equal(db.executed.length, 0);
+});
+
+/* ───────────────────── duplicate guard ───────────────────── */
+
+test('name+size keying ignores punctuation, case and spacing', () => {
+    assert.equal(dupGuard.normNameSize('HENLEY - 001 ( W )', 'S'), dupGuard.normNameSize('henley-001(w)', 's'));
+    assert.notEqual(dupGuard.normNameSize('HENLEY - 001 ( W )', 'S'), dupGuard.normNameSize('HENLEY - 001 ( W )', 'L'));
+});
+
+test('the live twin wins: most recent write, not the biggest stale number', () => {
+    const rows = [
+        { sku_key: 'henley-001-w-s', quantity: 539, updated_at: '2026-09-05T00:00:00.000Z' },
+        { sku_key: 'henley-001-b-copy-s', quantity: 7, updated_at: '2026-12-01T00:00:00.000Z' },
+    ];
+    assert.equal(dupGuard.pickSurvivor(rows).sku_key, 'henley-001-b-copy-s');
+    // pg hands back Date objects for timestamps; string coercion of those would sort
+    // by weekday/month name and pick the dead row
+    assert.equal(dupGuard.pickSurvivor(rows.map(r => ({ ...r, updated_at: new Date(r.updated_at) }))).sku_key, 'henley-001-b-copy-s');
+});
+
+test('pull plan blocks an add whose product+size the hub already tracks', () => {
+    const copy = [{
+        id: 9, title: 'HENLEY - 001 ( W )', handle: 'henley-001-b-copy', product_type: 'T-SHIRT',
+        variants: [{ id: 91, title: 'S', sku: '', inventory_item_id: 991, inventory: 7 }],
+    }];
+    const hub = [{ sku_key: 'henley-001-w-s', product_name: 'HENLEY - 001 ( W )', size: 'S', category: 'T-SHIRT', quantity: 539 }];
+    const plan = sync.buildPullPlan(copy, hub, { mode: 'match' });
+    const row = findRow(plan, 'henley-001-b-copy-s');
+    assert.equal(row.action, 'blocked_duplicate');
+    assert.equal(row.existing_sku_key, 'henley-001-w-s');
+    assert.equal(plan.stats.add, 0);
+    assert.equal(plan.stats.blocked_duplicate, 1);
+});
+
+test('pull apply refuses to insert a twin and reports the row it collided with', async () => {
+    const hub = [{ sku_key: 'henley-001-w-s', product_name: 'HENLEY - 001 ( W )', size: 'S', quantity: 539, updated_at: '2026-09-05T00:00:00.000Z' }];
+    const db = fakeDb([], hub);
+    const res = await sync.applyPullPlan(db, [
+        { sku_key: 'henley-001-b-copy-s', product_name: 'HENLEY-001(W)', size: 'S', category: 'T-SHIRT', shopify_qty: 7, action: 'add' },
+    ], { performedBy: 'tester' });
+    assert.equal(res.added, 0);
+    assert.equal(res.blocked_duplicates, 1);
+    assert.equal(res.blocked[0].existing_sku_key, 'henley-001-w-s');
+    assert.ok(!db.executed.some(e => e.sql.startsWith('INSERT INTO manual_inventory')), 'no insert may land for a duplicate shirt');
+});
+
+test('resolveLiveRow aims a write at the row still being touched, never backwards', async () => {
+    const hub = [
+        { sku_key: 'henley-001-w-s', product_name: 'HENLEY - 001 ( W )', size: 'S', quantity: 539, updated_at: '2026-09-05T00:00:00.000Z' },
+        { sku_key: 'henley-001-b-copy-s', product_name: 'HENLEY - 001 ( W )', size: 'S', quantity: 7, updated_at: '2026-12-01T00:00:00.000Z' },
+    ];
+    const db = { async query() { return hub; } };
+    const stale = await dupGuard.resolveLiveRow(db, { productName: 'HENLEY-001(W)', size: 'S', skuKey: 'henley-001-w-s', currentRow: hub[0] });
+    assert.equal(stale.row.sku_key, 'henley-001-b-copy-s');
+    assert.equal(stale.redirected, true);
+    // the live row must never be bounced back onto the phantom holding more stock
+    const live = await dupGuard.resolveLiveRow(db, { productName: 'HENLEY-001(W)', size: 'S', skuKey: 'henley-001-b-copy-s', currentRow: hub[1] });
+    assert.equal(live.row.sku_key, 'henley-001-b-copy-s');
+    assert.equal(live.redirected, false);
+    // an unknown shirt claims nothing, so the caller keeps its own row / creates one
+    assert.equal(await dupGuard.resolveLiveRow({ async query() { return []; } },
+        { productName: 'BRAND NEW HOODIE', size: 'M', skuKey: 'brand-new-hoodie-m' }), null);
 });
 
 /* ───────────────────────── push plan ───────────────────────── */

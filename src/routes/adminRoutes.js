@@ -8772,6 +8772,18 @@ router.post('/inventory/bulk-in', verifyToken, async (req, res) => {
                 'SELECT * FROM manual_inventory WHERE sku_key = $1',
                 [sku_key]
             );
+            // One row per shirt, not one row per key. Every writer here used to match
+            // on sku_key alone, so a renamed Shopify handle or a duplicated "- Copy"
+            // product grew a second manual_inventory row for the same name+size; the
+            // picker then listed one garment twice with different stock. Land the
+            // stock on the row that is still being written and only create a new row
+            // when nothing claims this product+size at all.
+            const dupGuard = require('../services/inventoryDupGuard');
+            const live = await dupGuard.resolveLiveRow(dbAdapter, { productName: product_name, size, skuKey: sku_key, currentRow: current[0] || null });
+            const targetRow = live ? live.row : (current[0] || null);
+            const targetKey = targetRow ? targetRow.sku_key : sku_key;
+            const redirectedFrom = targetRow && String(targetRow.sku_key) !== String(sku_key) ? sku_key : null;
+            current = targetRow ? [targetRow] : current;
             
             let quantityBefore = 0;
             let quantityAfter;
@@ -8783,7 +8795,7 @@ router.post('/inventory/bulk-in', verifyToken, async (req, res) => {
                 // Update existing inventory
                 await dbAdapter.query(
                     'UPDATE manual_inventory SET quantity = $1, updated_at = $2 WHERE sku_key = $3',
-                    [quantityAfter, timestamp, sku_key]
+                    [quantityAfter, timestamp, targetKey]
                 );
             } else {
                 quantityAfter = quantity;
@@ -8801,20 +8813,21 @@ router.post('/inventory/bulk-in', verifyToken, async (req, res) => {
                 `INSERT INTO inventory_adjustments 
                  (sku_key, product_name, size, adjustment_type, quantity_change, quantity_before, quantity_after, reference, notes, performed_by, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                [sku_key, product_name, size, 'bulk_in', quantity, quantityBefore, quantityAfter, reference || null, notes || null, performed_by || 'admin', timestamp]
+                [targetKey, product_name, size, 'bulk_in', quantity, quantityBefore, quantityAfter, reference || null, notes || null, performed_by || 'admin', timestamp]
             );
             
             results.push({
-                sku_key,
+                sku_key: targetKey,
                 product_name,
                 size,
                 quantity_added: quantity,
                 quantity_before: quantityBefore,
-                quantity_after: quantityAfter
+                quantity_after: quantityAfter,
+                ...(redirectedFrom ? { redirected_from: redirectedFrom, duplicate_rows: live.all.map(r => r.sku_key) } : {})
             });
             
             adjustmentRecords.push({
-                sku_key,
+                sku_key: targetKey,
                 product_name,
                 size,
                 adjustment_type: 'bulk_in',
@@ -8844,6 +8857,10 @@ router.post('/inventory/bulk-in', verifyToken, async (req, res) => {
             success: true,
             message: `Bulk inventory-in completed for ${results.length} SKU(s)`,
             processed: results.length,
+            // keys the operator picked that were stale twins — the UI names them so
+            // the divergence is visible instead of silently absorbed
+            redirected: results.filter(r => r.redirected_from)
+                .map(r => ({ from: r.redirected_from, to: r.sku_key, duplicates: r.duplicate_rows })),
             items: results,
             adjustment_records: adjustmentRecords,
             reference: reference || null,
@@ -8885,29 +8902,36 @@ router.post('/inventory/bulk-out', verifyToken, async (req, res) => {
                 'SELECT * FROM manual_inventory WHERE sku_key = $1',
                 [sku_key]
             );
+            // Same one-row-per-shirt rule as bulk-in: stock comes out of the row that
+            // is still being written, not a stale twin the picker happens to list.
+            const dupGuard = require('../services/inventoryDupGuard');
+            const live = await dupGuard.resolveLiveRow(dbAdapter, { productName: product_name, size, skuKey: sku_key, currentRow: current[0] || null });
+            const targetRow = live ? live.row : (current[0] || null);
 
-            if (current.length === 0) {
+            if (!targetRow) {
                 return res.status(400).json({ success: false, error: `SKU ${sku_key} not found in inventory — cannot subtract from zero` });
             }
 
-            const quantityBefore = current[0].quantity || 0;
+            const targetKey = targetRow.sku_key;
+            const redirectedFrom = String(targetKey) !== String(sku_key) ? sku_key : null;
+            const quantityBefore = targetRow.quantity || 0;
             const quantityAfter = Math.max(0, quantityBefore - quantity);
             const actualChange = quantityAfter - quantityBefore;
 
             await dbAdapter.query(
                 'UPDATE manual_inventory SET quantity = $1, updated_at = $2 WHERE sku_key = $3',
-                [quantityAfter, timestamp, sku_key]
+                [quantityAfter, timestamp, targetKey]
             );
 
             await dbAdapter.query(
                 `INSERT INTO inventory_adjustments
                  (sku_key, product_name, size, adjustment_type, quantity_change, quantity_before, quantity_after, reference, notes, performed_by, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                [sku_key, product_name, size, 'bulk_out', actualChange, quantityBefore, quantityAfter, reference || null, notes || null, performed_by || 'admin', timestamp]
+                [targetKey, product_name, size, 'bulk_out', actualChange, quantityBefore, quantityAfter, reference || null, notes || null, performed_by || 'admin', timestamp]
             );
 
-            results.push({ sku_key, product_name, size, quantity_removed: Math.abs(actualChange), quantity_before: quantityBefore, quantity_after: quantityAfter });
-            adjustmentRecords.push({ sku_key, product_name, size, adjustment_type: 'bulk_out', quantity_change: actualChange, quantity_before: quantityBefore, quantity_after: quantityAfter });
+            results.push({ sku_key: targetKey, product_name, size, quantity_removed: Math.abs(actualChange), quantity_before: quantityBefore, quantity_after: quantityAfter, ...(redirectedFrom ? { redirected_from: redirectedFrom, duplicate_rows: live.all.map(r => r.sku_key) } : {}) });
+            adjustmentRecords.push({ sku_key: targetKey, product_name, size, adjustment_type: 'bulk_out', quantity_change: actualChange, quantity_before: quantityBefore, quantity_after: quantityAfter });
         }
 
         const { invalidateCache } = require('../utils/cache');
@@ -8925,6 +8949,8 @@ router.post('/inventory/bulk-out', verifyToken, async (req, res) => {
             success: true,
             message: `Bulk inventory-out completed for ${results.length} SKU(s)`,
             processed: results.length,
+            redirected: results.filter(r => r.redirected_from)
+                .map(r => ({ from: r.redirected_from, to: r.sku_key, duplicates: r.duplicate_rows })),
             items: results,
             adjustment_records: adjustmentRecords,
             reference: reference || null,
@@ -8948,10 +8974,12 @@ router.post('/inventory/sync-from-shopify', verifyToken, async (req, res) => {
             return res.status(400).json({ success: false, error: 'No products found in Shopify catalog' });
         }
 
+        const dupGuard = require('../services/inventoryDupGuard');
         const timestamp = new Date().toISOString();
         const results = [];
         let added = 0;
         let skipped = 0;
+        let blockedDuplicates = 0;
 
         // Process each product and its variants
         for (const product of catalog) {
@@ -8977,6 +9005,25 @@ router.post('/inventory/sync-from-shopify', verifyToken, async (req, res) => {
                     continue; // Already exists, skip
                 }
 
+                // Key miss is not the same as "new product". This importer matched on
+                // sku_key alone, so a duplicated "- Copy" product or a renamed handle
+                // added a second row of zeros for a size the hub already tracked —
+                // one garment listed twice with different stock. Compare the shirt.
+                const size = variantTitle || 'FREE';
+                const twin = await dupGuard.findTwinInDb(dbAdapter, { productName: product.title, size });
+                if (twin) {
+                    blockedDuplicates++;
+                    results.push({
+                        sku_key: skuKey,
+                        product_name: product.title,
+                        size: size,
+                        existing_sku_key: twin.row.sku_key,
+                        duplicate_rows: twin.all.map(r => r.sku_key),
+                        action: 'skipped_duplicate'
+                    });
+                    continue;
+                }
+
                 // Determine category from product type or tags
                 let category = null;
                 const productType = (product.product_type || '').toUpperCase();
@@ -8989,9 +9036,6 @@ router.post('/inventory/sync-from-shopify', verifyToken, async (req, res) => {
                 } else if (productType.includes('BUNDLE') || productType.includes('SET')) {
                     category = 'BUNDLE';
                 }
-
-                // Extract size from variant title
-                const size = variantTitle || 'FREE';
 
                 // Insert new product into manual_inventory with zero quantity
                 await dbAdapter.query(
@@ -9029,6 +9073,8 @@ router.post('/inventory/sync-from-shopify', verifyToken, async (req, res) => {
             message: `Synced ${added} new product(s) from Shopify (${skipped} already existed)`,
             added: added,
             skipped: skipped,
+            // Shopify variants whose name+size is already tracked under another key
+            blocked_duplicates: blockedDuplicates,
             total_products: catalog.length,
             items: results
         });
@@ -9306,9 +9352,13 @@ router.post('/inventory/sync', verifyToken, async (req, res) => {
         const timestamp = new Date().toISOString();
 
         // First pass: validate and collect existing SKUs
-        const existingSkus = await dbAdapter.query('SELECT sku_key FROM manual_inventory');
+        const existingSkus = await dbAdapter.query('SELECT sku_key, product_name, size, quantity, updated_at FROM manual_inventory');
         const existingSkuSet = new Set(existingSkus.map(r => r.sku_key));
         const incomingSkuSet = new Set(items.map(i => i.sku_key));
+        // name+size index of the whole hub, so a key miss can be redirected onto the
+        // row that already tracks the shirt instead of growing another one.
+        const dupGuard = require('../services/inventoryDupGuard');
+        const twinIndex = dupGuard.buildTwinIndex(existingSkus);
 
         // Check for SKUs in hub but not in sheet
         for (const sku of existingSkuSet) {
@@ -9330,15 +9380,27 @@ router.post('/inventory/sync', verifyToken, async (req, res) => {
                 [sku_key]
             );
             
-            const quantityBefore = current.length > 0 ? (current[0].quantity || 0) : 0;
+            // A key miss is not a new product. If another row already claims this
+            // name+size and is the one still being written, the count belongs there —
+            // writing sheet figures onto stale keys is what split stock across twins.
+            const self = current[0] || null;
+            const twin = dupGuard.findTwin(twinIndex, product_name, size);
+            const candidates = (twin ? twin.all : [])
+                .filter(r => !self || String(r.sku_key) !== String(self.sku_key));
+            if (self) candidates.push(self);
+            const targetRow = candidates.length ? dupGuard.pickSurvivor(candidates) : null;
+            const targetKey = targetRow ? targetRow.sku_key : sku_key;
+            const redirectedFrom = targetRow && String(targetRow.sku_key) !== String(sku_key) ? sku_key : null;
+
+            const quantityBefore = targetRow ? (targetRow.quantity || 0) : 0;
             const quantityAfter = quantity;
             const change = quantityAfter - quantityBefore;
 
             if (!dry_run) {
-                if (current.length > 0) {
+                if (targetRow) {
                     await dbAdapter.query(
                         'UPDATE manual_inventory SET quantity = $1, category = COALESCE($2, category), reorder_level = COALESCE($3, reorder_level), updated_at = $4 WHERE sku_key = $5',
-                        [quantityAfter, category || null, reorder_level || 0, timestamp, sku_key]
+                        [quantityAfter, category || null, reorder_level || 0, timestamp, targetKey]
                     );
                 } else {
                     await dbAdapter.query(
@@ -9354,17 +9416,18 @@ router.post('/inventory/sync', verifyToken, async (req, res) => {
                     `INSERT INTO inventory_adjustments 
                      (sku_key, product_name, size, adjustment_type, quantity_change, quantity_before, quantity_after, reference, notes, performed_by, created_at)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                    [sku_key, product_name, size, 'sync', change, quantityBefore, quantityAfter, reference || 'sheet_sync', notes || null, performed_by || 'admin', timestamp]
+                    [targetKey, product_name, size, 'sync', change, quantityBefore, quantityAfter, reference || 'sheet_sync', notes || null, performed_by || 'admin', timestamp]
                 );
             }
 
             results.push({
-                sku_key,
+                sku_key: targetKey,
                 product_name,
                 size,
                 quantity_before: quantityBefore,
                 quantity_after: quantityAfter,
-                change
+                change,
+                ...(redirectedFrom ? { redirected_from: redirectedFrom, duplicate_rows: candidates.map(r => r.sku_key) } : {})
             });
         }
 
@@ -9380,6 +9443,8 @@ router.post('/inventory/sync', verifyToken, async (req, res) => {
                 ? `Dry run: ${results.length} SKU(s) would be synced` 
                 : `Sync completed for ${results.length} SKU(s)`,
             processed: results.length,
+            redirected: results.filter(r => r.redirected_from)
+                .map(r => ({ from: r.redirected_from, to: r.sku_key, duplicates: r.duplicate_rows })),
             items: results,
             mismatches,
             missing_in_hub,

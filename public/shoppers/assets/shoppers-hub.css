@@ -5275,6 +5275,9 @@ tr.ict-detail-row td { background: rgba(255,255,255,0.02); padding: 1rem 1.1rem;
 .sr-search-size { color: rgba(255,255,255,0.5); margin: 0 1rem; font-size: 0.7rem; }
 .sr-search-stock { font-variant-numeric: tabular-nums; font-size: 0.75rem; }
 .sr-search-stock.sr-reorder { color: #ffa502; }
+/* One product+size held by two manual_inventory rows — the line already points at
+   the row still being written, the badge says the stock figure spans more than one. */
+.sr-search-dup { margin-right: 0.6rem; padding: 0.1rem 0.4rem; border: 1px solid rgba(255,165,2,0.45); border-radius: 4px; color: #ffa502; background: rgba(255,165,2,0.1); font-size: 0.62rem; letter-spacing: 0.4px; white-space: nowrap; cursor: help; }
 .sr-search-empty { padding: 0.75rem 1rem; color: rgba(255,255,255,0.3); font-size: 0.8rem; }
 
 /* Bulk selected table */
