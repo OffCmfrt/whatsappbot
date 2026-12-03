@@ -42,6 +42,8 @@ const settings = require('../services/wms/settings');
 const wmsPerms = require('../services/wms/permissions');
 const identity = require('../services/wms/identity');
 const wmsDb = require('../services/wms/wmsDb');
+const barcodesDb = require('../services/wms/barcodes-db');
+const labels = require('../services/wms/labels');
 
 const API_VERSION = 'wms-phase1';
 
@@ -58,6 +60,8 @@ function createRouter(overrides = {}) {
         settings,
         wmsPerms,
         identity,
+        barcodesDb,
+        labels,
         isMissingTable: wmsDb.isMissingTable
     }, overrides);
 
@@ -269,6 +273,88 @@ function createRouter(overrides = {}) {
             actor: req.query.actor, ref: req.query.ref, from: req.query.from, to: req.query.to
         });
         res.json({ success: true, ...page });
+    }));
+
+    // ── barcodes and labels (Phase 2, plan §6) ────────────────────────────
+    //
+    // Minting a label is catalogue identity, not a stock movement, so these routes
+    // are gated ONLY by their dotted permission (labels.print / barcode.replace) and
+    // deliberately NOT by opts.ledger — a barcode can (and should) be printed while
+    // the ledger flag is still off. None of them touch manual_inventory.quantity.
+
+    router.get('/skus/:skuKey/barcode', wmsCan('labels.print'), asyncRoute(async (req, res) => {
+        const skuKey = deps.identity.normalizeSkuKey(req.params.skuKey);
+        const active = await deps.barcodesDb.getActiveBarcode(deps.pool, skuKey);
+        const history = await deps.barcodesDb.listBarcodes(deps.pool, skuKey);
+        res.json({ success: true, skuKey, active, history });
+    }));
+
+    /** Return the SKU's live label, minting it on first use, and render the ZPL. */
+    router.post('/skus/:skuKey/barcode', wmsCan('labels.print'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const skuKey = deps.identity.normalizeSkuKey(req.params.skuKey);
+        const { barcode, minted } = await deps.barcodesDb.ensureBarcode(deps.pool, {
+            skuKey, actor: req.wms.username, reason: body.reason || null
+        });
+        const sku = await deps.identity.lookupSkuByKey(deps.pool, skuKey);
+        const zpl = deps.labels.buildSkuLabelZpl({
+            productName: sku.productName, size: sku.size, colour: body.colour || '',
+            skuKey, barcodeValue: barcode.value, copies: body.copies || 1
+        });
+        await deps.barcodesDb.recordPrint(deps.pool, {
+            actor: req.wms.username, kind: 'sku', skuKey, barcodeValue: barcode.value,
+            copies: body.copies || 1, reason: body.reason || null
+        });
+        deps.logOperatorActivity(req, 'wms.barcode.mint', `${skuKey} ${barcode.value}`);
+        res.status(minted ? 201 : 200).json({ success: true, minted, barcode, zpl });
+    }));
+
+    router.post('/skus/:skuKey/barcode/replace', wmsCan('barcode.replace'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const skuKey = deps.identity.normalizeSkuKey(req.params.skuKey);
+        const result = await deps.barcodesDb.replaceBarcode(deps.pool, {
+            skuKey, actor: req.wms.username, reason: body.reason
+        });
+        const sku = await deps.identity.lookupSkuByKey(deps.pool, skuKey);
+        const zpl = deps.labels.buildSkuLabelZpl({
+            productName: sku.productName, size: sku.size, colour: body.colour || '',
+            skuKey, barcodeValue: result.current.value, copies: body.copies || 1
+        });
+        await deps.barcodesDb.recordPrint(deps.pool, {
+            actor: req.wms.username, kind: 'sku', skuKey, barcodeValue: result.current.value,
+            copies: body.copies || 1, reason: body.reason || 'replaced'
+        });
+        deps.logOperatorActivity(req, 'wms.barcode.replace', `${skuKey} ${result.previous || 'none'}→${result.current.value}`);
+        res.json({ success: true, ...result, zpl });
+    }));
+
+    /** Reprint from the label queue by an explicit code, or print a location label. */
+    router.post('/labels/print', wmsCan('labels.print'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const copies = body.copies || 1;
+        if (body.kind === 'location') {
+            const zpl = deps.labels.buildLocationLabelZpl({ code: body.code, barcodeValue: body.barcodeValue, copies });
+            await deps.barcodesDb.recordPrint(deps.pool, { actor: req.wms.username, kind: 'location', barcodeValue: body.barcodeValue, copies, reason: body.reason || null });
+            deps.logOperatorActivity(req, 'wms.label.print_location', String(body.barcodeValue || body.code || ''));
+            return res.json({ success: true, kind: 'location', zpl });
+        }
+        if (!body.barcodeValue) {
+            throw Object.assign(new Error('Provide a barcodeValue (or kind:location) to print.'), { code: 'WMS_BAD_REQUEST', status: 422 });
+        }
+        const resolved = await deps.barcodesDb.resolveBarcode(deps.pool, body.barcodeValue);
+        const sku = await deps.identity.lookupSkuByKey(deps.pool, resolved.skuKey);
+        const zpl = deps.labels.buildSkuLabelZpl({
+            productName: sku.productName, size: sku.size, colour: body.colour || '',
+            skuKey: resolved.skuKey, barcodeValue: resolved.value, copies
+        });
+        await deps.barcodesDb.recordPrint(deps.pool, { actor: req.wms.username, kind: 'sku', skuKey: resolved.skuKey, barcodeValue: resolved.value, copies, reason: body.reason || null });
+        deps.logOperatorActivity(req, 'wms.label.print', resolved.value);
+        res.json({ success: true, kind: 'sku', skuKey: resolved.skuKey, barcodeValue: resolved.value, zpl });
+    }));
+
+    /** Scanner read: turn a raw scan into a SKU (§6.5 routing, feeds §7 counts and §9 packing). */
+    router.get('/barcode/:value', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...(await deps.barcodesDb.resolveBarcode(deps.pool, req.params.value)) });
     }));
 
     // ── locations ──────────────────────────────────────────────────────────

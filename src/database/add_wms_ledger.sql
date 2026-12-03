@@ -281,6 +281,60 @@ ALTER TABLE hub_operators ADD COLUMN IF NOT EXISTS wms_role VARCHAR(32) NOT NULL
 ALTER TABLE hub_operators ADD COLUMN IF NOT EXISTS approval_pin_hash TEXT;
 ALTER TABLE hub_operators ADD COLUMN IF NOT EXISTS wms_status VARCHAR(12) NOT NULL DEFAULT 'Active';
 
+-- @@WMS_STEP@@
+-- ------------------------------------------------------------
+-- 10. Barcodes — Phase 2 (plan §6). OFFCOMFRT mints its own because none
+--     exist yet. `value` is OFC + 9 sequence digits + 1 Luhn check digit = 13
+--     chars (§6.1/§6.6); the digits come from wms_barcode_seq, NEVER max + 1
+--     (§4.5), and the check digit is computed in src/services/wms/barcodes.js
+--     before insert, so the DB constraint is a backstop, not the algorithm.
+--     Immutable and independent of the SKU (§6.2): renaming a product never
+--     invalidates a printed label. sku_key stays the canonical join (§2 of the
+--     Phase 1 baseline); sku_id is informational only, matching the ledger.
+-- ------------------------------------------------------------
+CREATE SEQUENCE IF NOT EXISTS wms_barcode_seq;
+
+CREATE TABLE IF NOT EXISTS wms_barcodes (
+    id           SERIAL PRIMARY KEY,
+    value        VARCHAR(13)  UNIQUE NOT NULL CHECK (value ~ '^OFC[0-9]{10}$'),
+    sku_key      VARCHAR(255) NOT NULL REFERENCES manual_inventory(sku_key),
+    sku_id       INTEGER,
+    status       VARCHAR(12)  NOT NULL DEFAULT 'Active'
+                 CHECK (status IN ('Active','Retired')),
+    replaced_by  INTEGER      REFERENCES wms_barcodes(id),
+    reason       VARCHAR(255),
+    created_at   TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
+    retired_at   TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_wms_barcode_sku    ON wms_barcodes(sku_key);
+CREATE INDEX IF NOT EXISTS idx_wms_barcode_status ON wms_barcodes(status);
+
+-- A SKU carries exactly one live label at a time; every earlier code survives as
+-- a Retired row (§6.2 "nothing is deleted"). The partial unique index is what
+-- makes a concurrent double-mint impossible rather than merely unlikely.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_wms_barcode_active_sku
+    ON wms_barcodes(sku_key) WHERE status = 'Active';
+
+-- @@WMS_STEP@@
+-- ------------------------------------------------------------
+-- 11. Label print log — who printed what, how many, and why (§4.1). A reprint
+--     appends a new row with a reason; it never rewrites history.
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS wms_label_prints (
+    id            BIGSERIAL PRIMARY KEY,
+    at            TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    actor         VARCHAR(120) NOT NULL,
+    kind          VARCHAR(16)  NOT NULL CHECK (kind IN ('sku','location')),
+    sku_key       VARCHAR(255),
+    barcode_value VARCHAR(32),
+    copies        INTEGER      NOT NULL DEFAULT 1 CHECK (copies > 0),
+    reason        VARCHAR(255)
+);
+
+CREATE INDEX IF NOT EXISTS idx_wms_label_prints_time ON wms_label_prints(at DESC);
+CREATE INDEX IF NOT EXISTS idx_wms_label_prints_sku  ON wms_label_prints(sku_key);
+
 COMMIT;
 
 -- ============================================================
@@ -299,6 +353,8 @@ COMMIT;
 --      WHERE key IN ('wms_ledger_enabled','wms_mirror_enabled');
 --
 -- Destructive removal — only when the tables hold nothing you want:
+--     DROP TABLE IF EXISTS wms_label_prints;
+--     DROP TABLE IF EXISTS wms_barcodes;
 --     DROP TABLE IF EXISTS wms_stock_snapshot;
 --     DROP TABLE IF EXISTS wms_reservations;
 --     DROP TABLE IF EXISTS wms_order_refs;
@@ -310,6 +366,7 @@ COMMIT;
 --     DROP FUNCTION IF EXISTS wms_block_movement_mutation();
 --     DROP FUNCTION IF EXISTS wms_block_audit_mutation();
 --     DROP SEQUENCE IF EXISTS wms_movement_no_seq;
+--     DROP SEQUENCE IF EXISTS wms_barcode_seq;
 --     ALTER TABLE hub_operators DROP COLUMN IF EXISTS wms_role;
 --     ALTER TABLE hub_operators DROP COLUMN IF EXISTS approval_pin_hash;
 --     ALTER TABLE hub_operators DROP COLUMN IF EXISTS wms_status;

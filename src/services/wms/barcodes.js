@@ -1,6 +1,22 @@
 
 'use strict';
 
+/**
+ * WMS Phase 2 — barcode symbology (pure, no database).
+ *
+ * This is the junior module the build plan says we "already own" (§3.3, §6). It
+ * is reused rather than rewritten: the Luhn algorithm and the OFC shape below are
+ * carried over verbatim from the existing working implementation so a label that
+ * was minted before the WMS existed still reads back identically after it.
+ *
+ * Shape (plan §6.1, §6.2, §6.6): `OFC` + 9 digits + 1 Luhn check digit = 13
+ * characters. §6.1 commits Code 128 to "13 characters" and the hardware
+ * acceptance in §6.6 counts "13 characters each", so the total length is the
+ * load-bearing contract — the sequence occupies 9 digits and the check digit the
+ * tenth. Minting itself (drawing the sequence) lives in barcodes-db.js; this
+ * module is pure so it can be unit-tested without a server.
+ */
+
 // Calculate the Luhn check digit for a 9-digit sequence.
 function calculateCheckDigit(sequence) {
     if (!/^\d{9}$/.test(sequence)) {

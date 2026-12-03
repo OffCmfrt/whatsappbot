@@ -606,6 +606,95 @@ test('real database: no WMS table holds a foreign key into a second catalogue', 
     }
 });
 
+test('real database: barcode mint is idempotent, resolves and replaces (plan §6.2)', { skip: SKIP }, async () => {
+    await ensureFixtures();
+    const bc = require('../src/services/wms/barcodes-db');
+    const { validateBarcode } = require('../src/services/wms/barcodes');
+    const sku = `wms-test-${process.pid}-bc-single`;
+    await exec(`INSERT INTO manual_inventory (product_name, size, sku_key, quantity)
+                VALUES ('BC Test Tee', 'M', $1, 5)
+                ON CONFLICT (sku_key) DO NOTHING`, [sku]);
+    // wms_barcodes has no append-only trigger, but clear any prior run's rows so
+    // the idempotency assertion below reads this run alone.
+    await exec('DELETE FROM wms_label_prints WHERE sku_key = $1', [sku]);
+    await exec('DELETE FROM wms_barcodes WHERE sku_key = $1', [sku]);
+
+    const first = await bc.ensureBarcode(pool, { skuKey: sku, actor: 'wms-test' });
+    assert.equal(first.minted, true, 'the first call mints');
+    assert.ok(validateBarcode(first.barcode.value), 'the minted code passes the Luhn check');
+
+    const second = await bc.ensureBarcode(pool, { skuKey: sku, actor: 'wms-test' });
+    assert.equal(second.minted, false, 'ensureBarcode is idempotent');
+    assert.equal(second.barcode.value, first.barcode.value, 'the same live code is returned');
+
+    const resolved = await bc.resolveBarcode(pool, first.barcode.value);
+    assert.equal(resolved.skuKey, sku);
+
+    await assert.rejects(
+        () => bc.replaceBarcode(pool, { skuKey: sku, actor: 'wms-test' }),
+        (e) => e.code === 'WMS_REASON_REQUIRED',
+        'a replacement must carry a reason'
+    );
+
+    const rep = await bc.replaceBarcode(pool, { skuKey: sku, actor: 'wms-test', reason: 'damaged label' });
+    assert.equal(rep.previous, first.barcode.value);
+    assert.notEqual(rep.current.value, first.barcode.value, 'a replacement is a brand-new code');
+    assert.ok(validateBarcode(rep.current.value));
+
+    await assert.rejects(
+        () => bc.resolveBarcode(pool, first.barcode.value),
+        (e) => e.code === 'WMS_RETIRED_BARCODE',
+        'the retired code is reported distinctly, never silently resolved (§6.6.6)'
+    );
+
+    const active = await exec("SELECT value FROM wms_barcodes WHERE sku_key = $1 AND status = 'Active'", [sku]);
+    assert.equal(active.rows.length, 1, 'exactly one Active barcode remains');
+    assert.equal(active.rows[0].value, rep.current.value);
+
+    const history = await bc.listBarcodes(pool, sku);
+    assert.equal(history.length, 2, 'the retired row is retained — nothing is deleted (§4.6)');
+
+    // Tear the whole fixture down: the barcode rows first (they carry the FK into
+    // manual_inventory), then the catalogue row, so a later pool-wide assertion
+    // such as the opening baseline never sees this test's SKU.
+    await exec('DELETE FROM wms_label_prints WHERE sku_key = $1', [sku]);
+    await exec('DELETE FROM wms_barcodes WHERE sku_key = $1', [sku]);
+    await exec('DELETE FROM manual_inventory WHERE sku_key = $1', [sku]);
+});
+
+test('real database: 1,000 concurrent mints yield 1,000 distinct valid codes (§6.2/§20)', { skip: SKIP }, async () => {
+    await ensureFixtures();
+    const bc = require('../src/services/wms/barcodes-db');
+    const { validateBarcode } = require('../src/services/wms/barcodes');
+    const N = 1000;
+    const prefix = `wms-test-${process.pid}-bcx-`;
+    await exec('DELETE FROM wms_label_prints WHERE sku_key LIKE $1', [prefix + '%']);
+    await exec('DELETE FROM wms_barcodes WHERE sku_key LIKE $1', [prefix + '%']);
+    await exec(`INSERT INTO manual_inventory (product_name, size, sku_key, quantity)
+                SELECT 'BC Concurrency', 'M', $1 || g, 1
+                  FROM generate_series(1, $2::int) g
+                ON CONFLICT (sku_key) DO NOTHING`, [prefix, N]);
+
+    const skus = Array.from({ length: N }, (_, i) => prefix + (i + 1));
+    const results = await Promise.all(skus.map((s) => bc.ensureBarcode(pool, { skuKey: s, actor: 'wms-test-concurrent' })));
+    const values = results.map((r) => r.barcode.value);
+
+    assert.equal(new Set(values).size, N, 'the sequence gave no two concurrent mints the same code');
+    assert.ok(values.every((v) => validateBarcode(v)), 'every minted code passes the Luhn check');
+
+    const dupes = await exec(`SELECT sku_key FROM wms_barcodes
+                               WHERE sku_key LIKE $1 AND status = 'Active'
+                               GROUP BY sku_key HAVING COUNT(*) > 1`, [prefix + '%']);
+    assert.equal(dupes.rows.length, 0, 'the partial-unique-active index held under concurrency');
+
+    // Remove the entire footprint. Leaving 1,000 unsynced catalogue rows behind
+    // would push the fixtures out of the opening baseline's limit 500 window in a
+    // later test — a cross-test pollution the suite must not tolerate.
+    await exec('DELETE FROM wms_label_prints WHERE sku_key LIKE $1', [prefix + '%']);
+    await exec('DELETE FROM wms_barcodes WHERE sku_key LIKE $1', [prefix + '%']);
+    await exec('DELETE FROM manual_inventory WHERE sku_key LIKE $1', [prefix + '%']);
+});
+
 test('real database: cleanup leaves the scratch schema usable', { skip: SKIP }, async () => {
     await ensureFixtures();
     // This is the teardown of the scratch data, not a business operation. The
