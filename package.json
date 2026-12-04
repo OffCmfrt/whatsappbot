@@ -20,7 +20,9 @@
     "test:zohoreturns": "node test/testZohoReturnShipping.js",
     "test:returns-feed": "node --test test/testReturnsFeedCache.js",
     "test:zohocredit": "node test/testZohoCreditNoteSettlement.js",
-    "test:phase1": "node test/testRedact.js && node test/testLogger.js && node test/testHealth.js"
+    "test:phase1": "node test/testRedact.js && node test/testLogger.js && node test/testHealth.js",
+    "test:wms": "node --test test/wms-*.test.js",
+    "test:wms:live": "node --test test/wms-db-live.test.js"
   },
   "keywords": [
     "whatsapp",

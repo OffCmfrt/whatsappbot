@@ -398,6 +398,19 @@ async function initializeDatabase() {
     
     // Initialize Performance Indexes
     await initializePerformanceIndexes();
+
+    // Initialize WMS Ledger Tables (Phase 1)
+    // Runs AFTER initializeManualInventoryTables on purpose: the WMS tables carry
+    // real foreign keys into manual_inventory(sku_key). Phase 1 ships with both
+    // wms_ledger_enabled and wms_mirror_enabled set to false, so this creates
+    // empty tables only - no stock is written and no existing behaviour changes.
+    // The DDL lives in ./add_wms_ledger.sql; ./wmsSchema.js is only a loader.
+    try {
+        const { initializeWmsTables } = require('./wmsSchema');
+        await initializeWmsTables(pool);
+    } catch (e) {
+        console.warn('⚠️ WMS tables init skipped:', e.message);
+    }
     
     // Initialize Zoho Sync Tables
     try {
