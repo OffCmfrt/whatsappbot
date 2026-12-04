@@ -71,8 +71,15 @@ test('the sidebar hides unimplemented routes and drops a group with nothing visi
     const groups = Wms.sidebarGroups(['count.run']);
     assert.deepEqual(groups.map((g) => g.group), ['Warehouse']);
     assert.deepEqual(groups[0].routes.map((r) => r.id), ['counts']);
-    // A viewer with no implemented screen sees nothing (no empty headings).
-    assert.deepEqual(Wms.sidebarGroups(['reports.view']), []);
+    // A role that holds only an unimplemented capability sees nothing (no empty
+    // headings): audit.view is gated on the still-unbuilt Audit screen.
+    assert.deepEqual(Wms.sidebarGroups(['audit.view']), []);
+    // Phase 4B: reports.view now surfaces the built Dashboard, and doubles as the
+    // catalog.view alias that surfaces Products (§14 alias honoured).
+    const viewer = Wms.sidebarGroups(['reports.view']);
+    assert.deepEqual(viewer.map((g) => g.group), ['Overview', 'Catalogue']);
+    assert.deepEqual(viewer[0].routes.map((r) => r.id), ['dashboard']);
+    assert.deepEqual(viewer[1].routes.map((r) => r.id), ['products']);
 });
 
 test('capsFromMatrix derives capabilities from the live /permissions/matrix (§ reuse, no new auth)', () => {
@@ -212,8 +219,10 @@ test('the shell reuses the existing Stock Counts screen with the shared api inje
 test('an unimplemented route shows "not available yet" and never fake data (§14/G)', () => {
     const dom = makeDom(['wmsSidebar', 'wmsMain']);
     const shell = Wms.createWms({ document: dom, location: { hash: '' }, fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ success: true }) }) });
-    shell.state.caps = ['reports.view', 'catalog.view'];
-    shell.renderRoute('dashboard');
+    // Receiving is permitted here but still Phase 5, so it must read "not available
+    // yet" — a registered route never renders fabricated operational data.
+    shell.state.caps = ['inward.receive', 'reports.view', 'catalog.view'];
+    shell.renderRoute('receiving');
     const main = dom.getElementById('wmsMain');
     assert.match(main.children[0].children.map((c) => c.textContent).join(' '), /not available yet|later WMS phase/i);
 });
@@ -289,4 +298,101 @@ test('index.html pins the WMS assets and keeps the eight legacy tabs intact', ()
     assert.equal(tabs, 8, 'all eight Inventory Control tabs remain mounted');
     assert.match(INDEX, /id="ictTabs"/);
     assert.match(INDEX, /id="ictMain"/);
+});
+
+// ── Phase 4B screens: dashboard + products render real data via the shared api ──
+
+function flush() { return new Promise((r) => setTimeout(r, 0)); }
+function collectClass(root, re, out) {
+    out = out || [];
+    if (root.attrs && re.test(root.attrs.class || '')) out.push(root);
+    (root.children || []).forEach((c) => collectClass(c, re, out));
+    return out;
+}
+function textOf(root, re) {
+    return collectClass(root, re).map((n) => n.textContent);
+}
+
+test('dashboard screen renders ledger numbers and shows n/a (never a fake zero) for sourceless tiles (§I.8/§H)', async () => {
+    const snapshot = {
+        success: true, generatedAt: new Date().toISOString(),
+        position: {
+            uniqueSkus: { value: 3, unavailable: false }, sellable: { value: 12, unavailable: false },
+            availableToSell: { value: 9, unavailable: false }, reserved: { value: 3, unavailable: false },
+            damaged: { value: 2, unavailable: false, bad: true },
+            inventoryValueAtCost: { value: null, unavailable: true, note: 'no cost' },
+            pendingInward: { value: null, unavailable: true, note: 'no PO table' }
+        },
+        flow: { packedToday: { value: 7, unavailable: false }, packingNow: { value: null, unavailable: true, note: 'p5' } },
+        panels: {
+            lowAndOut: [{ skuKey: 'a-m', available: 5, reorderLevel: 5 }, { skuKey: 'b-l', available: 0, reorderLevel: 4 }],
+            ledgerCheck: { available: true, clean: true, movements: 42 }
+        }
+    };
+    const dom = makeDom(['wmsSidebar', 'wmsMain']);
+    let dashHits = 0;
+    const shell = Wms.createWms({
+        document: dom, location: { hash: '' }, storage: { getItem: () => 'tok' },
+        fetch: (url) => {
+            if (/\/dashboard/.test(url)) { dashHits += 1; return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshot) }); }
+            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ success: true }) });
+        }
+    });
+    shell.state.caps = ['reports.view'];
+    shell.renderRoute('dashboard');
+    await flush(); await flush();
+    const main = dom.getElementById('wmsMain');
+    // Tear the live poll down up front so a later assertion failure cannot leak a
+    // 30 s timer into the rest of the suite (the DOM is already rendered).
+    if (shell.state._poll && shell.state._poll.stop) shell.state._poll.stop();
+    assert.ok(dashHits >= 1, 'the dashboard hit the /dashboard endpoint through the shared api()');
+    // Position + Flow strips rendered.
+    assert.deepEqual(textOf(main, /wms-strip-title/), ['Position', 'Flow · today']);
+    // A real ledger number is shown, not a placeholder.
+    const kpiValues = textOf(main, /ict-kpi-value/);
+    assert.ok(kpiValues.includes('12'), 'sellable 12 renders as a real figure');
+    assert.ok(kpiValues.includes('7'), 'packed today 7 renders');
+    // Sourceless tiles read n/a with a "not yet supported" label — never a 0 (§H).
+    assert.ok(kpiValues.includes('n/a'), 'unavailable tiles render n/a');
+    const labels = textOf(main, /ict-kpi-label/).join(' ');
+    assert.match(labels, /Inventory value at cost — not yet supported/);
+    // Ledger-check footer states the clean result with the real movement count.
+    const allText = []; (function walk(n) { if (n._text) allText.push(n._text); (n.children || []).forEach(walk); })(main);
+    assert.match(allText.join(' '), /Clean[\s\S]*42[\s\S]*movements/);
+    // Navigating away clears the stored poll handle.
+    shell.renderRoute('labels');
+    assert.equal(shell.state._poll, null, 'leaving the dashboard tears down its poll');
+});
+
+test('products screen uses cursor pagination (appends, never OFFSET) and a Load more control (§I.11)', async () => {
+    const dom = makeDom(['wmsSidebar', 'wmsMain']);
+    const urls = [];
+    const page1 = { success: true, items: [{ skuKey: 'a-m', productName: 'Alpha', size: 'M', buckets: { Sellable: 8 }, reserved: 3, available: 5 }, { skuKey: 'b-l', productName: 'Beta', size: 'L', buckets: { Sellable: 0 }, reserved: 0, available: 0 }], nextCursor: 'b-l' };
+    const page2 = { success: true, items: [{ skuKey: 'c-s', productName: 'Gamma', size: 'S', buckets: { Sellable: 4 }, reserved: 0, available: 4 }], nextCursor: null };
+    const shell = Wms.createWms({
+        document: dom, location: { hash: '' }, storage: { getItem: () => 'tok' },
+        fetch: (url) => {
+            urls.push(url);
+            const body = /cursor=/.test(url) ? page2 : page1;
+            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+        }
+    });
+    shell.state.caps = ['catalog.edit'];
+    shell.renderRoute('products');
+    await flush(); await flush();
+    assert.ok(urls[0].includes('/skus?limit=50') && !/offset/i.test(urls[0]), 'first page requests no offset');
+    assert.ok(urls[0].includes('limit=50'), 'the page size is fixed via limit');
+    let main = dom.getElementById('wmsMain');
+    assert.ok(find(main, (n) => n.textContent === 'a-m') && find(main, (n) => n.textContent === 'b-l'), 'first page rows are on screen');
+    const more = find(dom.getElementById('wmsMain'), (n) => n.attrs && /ict-btn/.test(n.attrs.class || '') && n.textContent === 'Load more');
+    assert.ok(more, 'a Load more button appears while a nextCursor is returned');
+    more.fire('click');
+    await flush(); await flush();
+    assert.ok(urls[1] && /cursor=b-l/.test(urls[1]), 'the next page requests by cursor, not offset (§I.11)');
+    assert.ok(!/offset/i.test(urls[1]), 'no OFFSET anywhere');
+    main = dom.getElementById('wmsMain');
+    // page 1 rows remain AND page 2 appended (cursor pagination accumulates).
+    assert.ok(find(main, (n) => n.textContent === 'a-m'), 'earlier rows are preserved');
+    assert.ok(find(main, (n) => n.textContent === 'c-s'), 'the next page appended without a reload');
+    assert.equal(find(main, (n) => n.textContent === 'Load more'), null, 'the control disappears once nextCursor is null');
 });

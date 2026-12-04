@@ -177,6 +177,26 @@
 .wms-unavailable { max-width: 640px; }
 .wms-muted { color: var(--wms-muted); }
 
+/* Dashboard + Products screens (Phase 4B) */
+.wms-secttl { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin-bottom: .8rem; }
+.wms-secttl h3 { font-family: Outfit, sans-serif; font-weight: 600; margin: 0; }
+.wms-strip { margin-bottom: 1.25rem; }
+.wms-strip-title {
+    font-family: "Archivo Narrow", Inter, sans-serif; text-transform: uppercase;
+    letter-spacing: .12em; font-size: .74rem; color: var(--wms-faint); margin-bottom: .4rem;
+}
+.wms-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; margin-top: 1rem; }
+.wms-panels .ict-card { padding: 1rem; }
+.wms-panels h4 { font-family: Outfit, sans-serif; margin: 0 0 .6rem; font-size: .95rem; }
+.wms-panels .ict-card.is-bad h4 { border-bottom: 2px solid #fff; padding-bottom: .2rem; }
+.wms-toolbar { display: flex; gap: .5rem; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; }
+.ict-input {
+    font-family: Inter, sans-serif; font-size: .9rem; padding: .5rem .7rem;
+    background: var(--wms-raised); color: var(--wms-text); border: 1px solid var(--wms-line);
+    border-radius: 8px; min-width: 240px;
+}
+.wms-more { margin-top: .8rem; display: flex; gap: .6rem; align-items: center; color: var(--wms-muted); font-size: .85rem; }
+
 /* focus ring must never be removed — the scanner lands here (§16.3) */
 #wmsApp :focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 

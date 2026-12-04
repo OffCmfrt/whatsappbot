@@ -45,6 +45,7 @@ const wmsDb = require('../services/wms/wmsDb');
 const barcodesDb = require('../services/wms/barcodes-db');
 const labels = require('../services/wms/labels');
 const countsDb = require('../services/wms/counts-db');
+const readSide = require('../services/wms/readSide');
 
 const API_VERSION = 'wms-phase1';
 
@@ -64,6 +65,7 @@ function createRouter(overrides = {}) {
         barcodesDb,
         labels,
         countsDb,
+        readSide,
         isMissingTable: wmsDb.isMissingTable
     }, overrides);
 
@@ -235,11 +237,24 @@ function createRouter(overrides = {}) {
         const page = await deps.ledgerDb.getStockOverview(deps.pool, {
             limit: req.query.limit,
             offset: req.query.offset,
+            cursor: req.query.cursor,
             search: req.query.search,
             buffer: req.wmsSettings.default_buffer,
             onlyWithLedger: String(req.query.ledgerOnly) === 'true'
         });
-        res.json({ success: true, count: page.rows.length, buffer: req.wmsSettings.default_buffer, items: page.rows });
+        res.json({ success: true, count: page.rows.length, buffer: req.wmsSettings.default_buffer, nextCursor: page.nextCursor || null, items: page.rows });
+    }));
+
+    // ── Phase 4 read side ──────────────────────────────────────────────
+    //
+    // Dashboard is the plan §14.1 aggregate. Reads work whether or not the ledger
+    // is enabled (shadow mode); it never writes. Gated by reports.view, matching
+    // the navigation table.
+    router.get('/dashboard', wmsCan('reports.view'), asyncRoute(async (req, res) => {
+        const snapshot = await deps.readSide.dashboardSnapshot(deps.pool, {
+            reconcile: deps.reconcile, settings: req.wmsSettings
+        });
+        res.json(Object.assign({ success: true }, snapshot));
     }));
 
     router.get('/skus/:skuKey', wmsCan('catalog.view'), asyncRoute(async (req, res) => {

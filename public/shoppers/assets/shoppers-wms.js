@@ -58,8 +58,8 @@
     // Screens that belong to later phases are registered here (so deep links and
     // the route table stay complete) but flagged implemented:false.
     var ROUTES = [
-        { id: 'dashboard', label: 'Dashboard', group: 'Overview', gate: 'reports.view', implemented: false },
-        { id: 'products', label: 'Products and SKUs', group: 'Catalogue', gate: 'catalog.view', implemented: false },
+        { id: 'dashboard', label: 'Dashboard', group: 'Overview', gate: 'reports.view', implemented: true },
+        { id: 'products', label: 'Products and SKUs', group: 'Catalogue', gate: 'catalog.view', implemented: true },
         { id: 'labels', label: 'Barcode labels', group: 'Catalogue', gate: 'labels.print', implemented: false, note: 'phase2-ui-gap' },
         { id: 'receiving', label: 'Receiving', group: 'Warehouse', gate: 'inward.receive', implemented: false },
         { id: 'qc', label: 'Returns QC', group: 'Warehouse', gate: 'qc.decide', implemented: false },
@@ -181,6 +181,21 @@
     function fmtMoney(n) {
         var num = Number(n) || 0;
         return '₹' + num.toLocaleString('en-IN', { maximumFractionDigits: 0 });
+    }
+    function fmtQty(n) {
+        if (n === null || n === undefined) return '—';
+        var num = Number(n);
+        if (!isFinite(num)) return '—';
+        return num.toLocaleString('en-IN');
+    }
+    function fmtAgo(d) {
+        var dt = d instanceof Date ? d : new Date(d);
+        if (isNaN(dt.getTime())) return '—';
+        var s = Math.round((Date.now() - dt.getTime()) / 1000);
+        if (s < 60) return s + 's ago';
+        if (s < 3600) return Math.round(s / 60) + 'm ago';
+        if (s < 86400) return Math.round(s / 3600) + 'h ago';
+        return Math.round(s / 86400) + 'd ago';
     }
 
     // ── factory: bind the shell to an environment (browser globals or fakes) ─
@@ -354,17 +369,172 @@
             });
         }
 
+        // Turn a snapshot tile ({value, unavailable, bad, warn, note}) into a
+        // kpiGrid cell. An unavailable source reads "n/a · not yet supported",
+        // never a fabricated zero (§H). Severity is by shape/word via CSS class.
+        function kpiFrom(name, t) {
+            if (!t || t.unavailable) {
+                return { label: name + ' — not yet supported', value: 'n/a', severity: '' };
+            }
+            var sev = t.bad ? 'bad' : (t.warn ? 'warn' : '');
+            return { label: name, value: fmtQty(t.value), severity: sev };
+        }
+
+        // §14.1 strip order, verbatim from the plan.
+        var POSITION_ORDER = [
+            ['uniqueSkus', 'Unique SKUs'], ['physicalUnits', 'Physical units'],
+            ['sellable', 'Sellable'], ['availableToSell', 'Available to sell'],
+            ['reserved', 'Reserved'], ['inPacking', 'In packing'],
+            ['qcHold', 'QC hold'], ['damaged', 'Damaged'],
+            ['inventoryValueAtCost', 'Inventory value at cost'], ['stockedOut', 'Stocked out'],
+            ['lowStock', 'Low stock'], ['pendingInward', 'Pending inward']
+        ];
+        var FLOW_ORDER = [
+            ['ordersAwaitingPacking', 'Orders awaiting packing'], ['packingNow', 'Packing now'],
+            ['packedToday', 'Packed today'], ['wrongScansToday', 'Wrong scans today'],
+            ['adjustmentsToday', 'Adjustments today'], ['adjustmentsAwaitingApproval', 'Adjustments awaiting approval'],
+            ['openExceptions', 'Open exceptions'], ['shortOrders', 'Short orders']
+        ];
+
+        function openSkuDetail(skuKey) {
+            return api('/skus/' + encodeURIComponent(skuKey)).then(function (d) {
+                var body = h('div');
+                var b = d.buckets || {};
+                body.appendChild(h('p', { class: 'wms-muted', text: (d.productName || '') + ' · ' + (d.size || '') }));
+                var facts = [
+                    ['Physical', d.physical], ['Sellable', b.Sellable], ['Reserved', d.reserved],
+                    ['Available', d.available], ['In packing', b.Packing], ['QC hold', b.QCHold],
+                    ['Damaged', b.Damaged], ['Shopify (computed)', d.shopify], ['Legacy qty', d.legacyQuantity]
+                ];
+                body.appendChild(tbl([{ key: 'k', label: 'Figure' }, { key: 'v', label: 'Value', align: 'right', render: function (r) { return fmtQty(r.v); } }], facts.map(function (f) { return { k: f[0], v: f[1] }; }), { empty: 'No balances recorded.' }));
+                if (d.locations && d.locations.length) {
+                    body.appendChild(h('p', { class: 'wms-muted', text: 'By shelf' }));
+                    body.appendChild(tbl([{ key: 'code', label: 'Location' }, { key: 'bucket', label: 'Bucket' }, { key: 'qty', label: 'Qty', align: 'right' }], d.locations, { empty: 'None.' }));
+                }
+                modal({ title: skuKey, body: body });
+            }, function (err) { toast(err && err.message ? err.message : 'Could not load that SKU.', 'bad'); });
+        }
+
+        function mountDashboard(container) {
+            var card = h('div', { class: 'ict-card' });
+            var head = h('div', { class: 'wms-secttl' });
+            head.appendChild(h('h3', { text: 'Warehouse dashboard' }));
+            var stamp = h('span', { class: 'wms-muted', text: 'Loading live figures…' });
+            head.appendChild(stamp);
+            var posHost = h('div', { class: 'wms-strip' });
+            var flowHost = h('div', { class: 'wms-strip' });
+            var panelHost = h('div', { class: 'wms-panels' });
+            card.appendChild(head); card.appendChild(posHost); card.appendChild(flowHost); card.appendChild(panelHost);
+            container.appendChild(card);
+
+            function load() {
+                return api('/dashboard').then(function (d) {
+                    posHost.textContent = ''; flowHost.textContent = ''; panelHost.textContent = '';
+                    posHost.appendChild(h('div', { class: 'wms-strip-title', text: 'Position' }));
+                    posHost.appendChild(kpiGrid(POSITION_ORDER.map(function (p) { return kpiFrom(p[1], d.position && d.position[p[0]]); })));
+                    flowHost.appendChild(h('div', { class: 'wms-strip-title', text: 'Flow · today' }));
+                    flowHost.appendChild(kpiGrid(FLOW_ORDER.map(function (p) { return kpiFrom(p[1], d.flow && d.flow[p[0]]); })));
+
+                    var low = (d.panels && d.panels.lowAndOut) || [];
+                    var lowCard = h('div', { class: 'ict-card' }, [
+                        h('h4', { text: 'Low and out of stock' }),
+                        tbl([
+                            { key: 'skuKey', label: 'SKU' },
+                            { key: 'available', label: 'Available', align: 'right', render: function (r) { return fmtQty(r.available); } },
+                            { key: 'reorderLevel', label: 'Reorder at', align: 'right', render: function (r) { return fmtQty(r.reorderLevel); } }
+                        ], low, { empty: 'Nothing below its reorder point.', click: function (r) { openSkuDetail(r.skuKey); } })
+                    ]);
+                    var lc = d.panels && d.panels.ledgerCheck;
+                    var ledgerText, ledgerSev = '';
+                    if (!lc || lc.available === false) { ledgerText = (lc && lc.note) || 'Reconciliation unavailable.'; }
+                    else if (lc.clean) { ledgerText = 'Clean — every balance matches the movement ledger (' + fmtQty(lc.movements) + ' movements).'; }
+                    else { ledgerText = lc.differences + ' mismatch(es) — see Reports → Ledger reconciliation.'; ledgerSev = 'is-bad'; }
+                    var ledgerCard = h('div', { class: 'ict-card ' + ledgerSev }, [
+                        h('h4', { text: 'Ledger check' }),
+                        h('p', { text: ledgerText })
+                    ]);
+                    panelHost.appendChild(lowCard); panelHost.appendChild(ledgerCard);
+
+                    stamp.textContent = 'Live · ' + fmtDate(d.generatedAt);
+                }, function (err) {
+                    stamp.textContent = 'Unavailable';
+                    panelHost.textContent = '';
+                    panelHost.appendChild(h('p', { class: 'wms-muted', text: (err && err.message) || 'Could not reach the warehouse data.' }));
+                });
+            }
+            load();
+            state._poll = poll(load, 30000, { whenVisible: true });
+        }
+
+        function mountProducts(container) {
+            var card = h('div', { class: 'ict-card' });
+            var bar = h('div', { class: 'wms-toolbar' });
+            var input = h('input', { type: 'search', class: 'ict-input', placeholder: 'Search SKU or product…', 'aria-label': 'Search SKUs' });
+            var go = h('button', { class: 'ict-btn', type: 'button', text: 'Search' });
+            bar.appendChild(input); bar.appendChild(go);
+            var tableHost = h('div');
+            var moreHost = h('div', { class: 'wms-more' });
+            card.appendChild(bar); card.appendChild(tableHost); card.appendChild(moreHost);
+            container.appendChild(card);
+
+            var cursor = null, acc = [], loading = false, term = '';
+            var COLS = [
+                { key: 'skuKey', label: 'SKU' },
+                { key: 'productName', label: 'Product' },
+                { key: 'size', label: 'Size' },
+                { key: 'sellable', label: 'Sellable', align: 'right', render: function (r) { return fmtQty(r.buckets && r.buckets.Sellable); } },
+                { key: 'reserved', label: 'Reserved', align: 'right', render: function (r) { return fmtQty(r.reserved); } },
+                { key: 'available', label: 'Available', align: 'right', render: function (r) { return fmtQty(r.available); } },
+                { key: 'packing', label: 'Packing', align: 'right', render: function (r) { return fmtQty(r.buckets && r.buckets.Packing); } },
+                { key: 'qc', label: 'QC', align: 'right', render: function (r) { return fmtQty(r.buckets && r.buckets.QCHold); } },
+                { key: 'damaged', label: 'Damaged', align: 'right', render: function (r) { return fmtQty(r.buckets && r.buckets.Damaged); } }
+            ];
+            function render() {
+                tableHost.textContent = '';
+                tableHost.appendChild(tbl(COLS, acc, { empty: 'No SKUs match that search.', click: function (r) { openSkuDetail(r.skuKey); } }));
+            }
+            function load(reset) {
+                if (loading) return Promise.resolve();
+                if (reset) { cursor = null; acc = []; }
+                loading = true; moreHost.textContent = 'Loading…';
+                var qs = '/skus?limit=50' + (term ? ('&search=' + encodeURIComponent(term)) : '') + (!reset && cursor ? ('&cursor=' + encodeURIComponent(cursor)) : '');
+                return api(qs).then(function (d) {
+                    acc = acc.concat(d.items || []);
+                    cursor = d.nextCursor || null;
+                    moreHost.textContent = '';
+                    render();
+                    if (cursor) {
+                        var b = h('button', { class: 'ict-btn', type: 'button', text: 'Load more' });
+                        b.addEventListener('click', function () { load(false); });
+                        moreHost.appendChild(b);
+                    }
+                }, function (err) {
+                    moreHost.textContent = '';
+                    toast((err && err.message) || 'Could not load SKUs.', 'bad');
+                }).finally(function () { loading = false; });
+            }
+            function runSearch() { term = (input.value || '').trim(); load(true); }
+            go.addEventListener('click', runSearch);
+            input.addEventListener('keydown', function (e) { if (e && e.key === 'Enter') runSearch(); });
+            load(true);
+        }
+
         var SCREENS = {
-            counts: mountCounts
-            // dashboard/products/orders/exchanges/forecast/reports/config land in
-            // Phase 4B–4D; until then their routes are implemented:false and this
-            // map has no entry, so a visit falls through to the honest unavailable
-            // panel instead of a stub.
+            counts: mountCounts,
+            dashboard: mountDashboard,
+            products: mountProducts
+            // orders/exchanges/forecast/reports/config land in Phase 4C–4D; until
+            // then their routes are implemented:false and this map has no entry, so
+            // a visit falls through to the honest unavailable panel, never a stub.
         };
 
         function renderRoute(id) {
             var container = doc.getElementById('wmsMain');
             if (!container) return;
+            // Stop any live poll the previous screen started before re-rendering,
+            // so navigating away cannot leave a timer refreshing detached DOM.
+            if (state._poll && state._poll.stop) state._poll.stop();
+            state._poll = null;
             var route = ROUTE_BY_ID[id];
             state.routeId = id;
             if (!route) { renderUnavailable(container, null); return; }

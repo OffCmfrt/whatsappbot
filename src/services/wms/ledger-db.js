@@ -668,16 +668,20 @@ async function seedOpeningSellable(dbPool, {
  */
 async function getStockOverview(dbPool, opts = {}) {
     const limit = Math.min(Math.max(Number(opts.limit) || 200, 1), 1000);
-    const offset = Math.max(Number(opts.offset) || 0, 0);
+    // Keyset (cursor) pagination is the plan's requirement for the Phase 4 read
+    // side (§E). It is fully additive: when no cursor is supplied the legacy
+    // offset path is taken unchanged, so every existing caller still works.
+    const cursor = typeof opts.cursor === 'string' && opts.cursor.trim() ? opts.cursor.trim() : null;
+    const offset = cursor ? 0 : Math.max(Number(opts.offset) || 0, 0);
     const search = typeof opts.search === 'string' && opts.search.trim() ? opts.search.trim().slice(0, 80) : null;
     const client = await dbPool.connect();
     try {
-        const params = [search];
+        const params = [search, cursor];
         const having = opts.onlyWithLedger
             ? "HAVING COALESCE(SUM(b.qty), 0) > 0"
             : '';
         const res = await client.query(
-            `SELECT i.id AS sku_id, i.sku_key, i.product_name, i.size, i.category,
+            `SELECT i.id AS sku_id, i.sku_key, i.product_name, i.size, i.category, i.reorder_level,
                     i.quantity AS legacy_quantity,
                     COALESCE(SUM(CASE WHEN b.bucket = 'Sellable' THEN b.qty END), 0)::int AS sellable,
                     COALESCE(SUM(CASE WHEN b.bucket = 'Packing'  THEN b.qty END), 0)::int AS packing,
@@ -690,10 +694,11 @@ async function getStockOverview(dbPool, opts = {}) {
                             FROM wms_reservations WHERE state = 'Active' GROUP BY sku_key) r
                       ON r.sku_key = i.sku_key
               WHERE ($1::text IS NULL OR i.sku_key ILIKE '%' || $1 || '%' OR i.product_name ILIKE '%' || $1 || '%')
-              GROUP BY i.id, i.sku_key, i.product_name, i.size, i.category, i.quantity
+                AND ($2::text IS NULL OR i.sku_key > $2)
+              GROUP BY i.id, i.sku_key, i.product_name, i.size, i.category, i.reorder_level, i.quantity
               ${having}
               ORDER BY i.sku_key ASC
-              LIMIT $${params.push(limit)} OFFSET $${params.push(offset)}`,
+              LIMIT $${params.push(limit)}${cursor ? '' : ` OFFSET $${params.push(offset)}`}`,
             params
         );
         const buffer = Number.isFinite(Number(opts.buffer)) ? Number(opts.buffer) : 0;
@@ -711,13 +716,19 @@ async function getStockOverview(dbPool, opts = {}) {
                 productName: row.product_name,
                 size: row.size,
                 category: row.category,
+                reorderLevel: Number(row.reorder_level || 0),
                 legacyQuantity: Number(row.legacy_quantity || 0),
                 reserved: Number(row.reserved || 0),
                 buckets,
                 ...calculateStockFromBuckets(buckets, Number(row.reserved || 0), buffer)
             };
         });
-        return { rows, limit, offset };
+        const nextCursor = cursor !== null || rows.length === limit
+            ? (rows.length ? rows[rows.length - 1].skuKey : null)
+            : null;
+        return cursor !== null
+            ? { rows, limit, cursor, nextCursor }
+            : { rows, limit, offset, nextCursor };
     } finally {
         client.release();
     }
