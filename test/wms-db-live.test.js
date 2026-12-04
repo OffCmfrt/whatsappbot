@@ -695,6 +695,162 @@ test('real database: 1,000 concurrent mints yield 1,000 distinct valid codes (§
     await exec('DELETE FROM manual_inventory WHERE sku_key LIKE $1', [prefix + '%']);
 });
 
+// ── Phase 3: stock counts (plan §7) ────────────────────────────────────────
+//
+// The count lifecycle is the one place a physical reading becomes a number that
+// either queues a correction (Cycle) or writes opening stock (GoLive). These run
+// against the same schema/fixtures as the rest of the file.
+//
+// Phase 2 (§6.2) commits to ONE live label per SKU — uq_wms_barcode_active_sku
+// allows a single Active barcode per sku_key — so a scan identifies the product
+// and records it once at the current shelf. Re-reading the same label is the
+// duplicate the plan refuses (§7.2). Multiple units of one SKU therefore surface
+// through the reviewer's recount (§7.3), which is exactly how the reference
+// modules behave: count-scanning.recordCountScan keys counted on distinct
+// barcodes, counts.js holds the quantity correction in `recount`, and the DB
+// gives only one Active label to scan. The server mirrors both, never invents a
+// second live label.
+
+const countsDb = require('../src/services/wms/counts-db');
+const barcodesDb = require('../src/services/wms/barcodes-db');
+
+// The SKU's single live label, minted on first use through the Phase 2 module so
+// the code is valid, unique and Active by construction (no blind probing).
+async function liveLabel(skuKey, actor) {
+    const res = await barcodesDb.ensureBarcode(pool, { skuKey, actor: actor || 'counter' });
+    return res.barcode.value;
+}
+
+async function clearCountFootprint(skuKeys) {
+    // Movements are append-only, so a scratch reset lowers the trigger exactly the
+    // way the migration and the final cleanup test do.
+    await exec('SET session_replication_role = replica');
+    try {
+        for (const s of skuKeys) {
+            await exec('DELETE FROM wms_count_scans WHERE sku_key = $1', [s]);
+            await exec('DELETE FROM wms_count_lines WHERE sku_key = $1', [s]);
+            await exec('DELETE FROM wms_adjustments WHERE sku_key = $1', [s]);
+            await exec('DELETE FROM wms_stock_balances WHERE sku_key = $1', [s]);
+            await exec('DELETE FROM wms_movements WHERE sku_key = $1', [s]);
+            await exec('DELETE FROM wms_barcodes WHERE sku_key = $1', [s]);
+            await exec('DELETE FROM manual_inventory WHERE sku_key = $1', [s]);
+        }
+    } finally {
+        await exec('RESET session_replication_role');
+    }
+}
+
+async function sellable(skuKey, locationId) {
+    const res = await exec("SELECT COALESCE(SUM(qty),0)::int AS n FROM wms_stock_balances WHERE sku_key = $1 AND location_id = $2 AND bucket = 'Sellable'", [skuKey, locationId]);
+    return res.rows[0].n;
+}
+
+test('real database: a cycle count enforces shelf-first, dedupes, ghosts, recounts and queues an adjustment (§7)', { skip: SKIP }, async () => {
+    await ensureFixtures();
+    const a = await locId('TST-A');
+    const sc = `wms-test-${process.pid}-cycle-1`;
+    const gh = `wms-test-${process.pid}-cycle-ghost`;
+    for (const s of [sc, gh]) {
+        await exec(`INSERT INTO manual_inventory (product_name, size, sku_key, quantity) VALUES ('Cycle Tee', 'M', $1, 0) ON CONFLICT (sku_key) DO NOTHING`, [s]);
+    }
+    const unit = await liveLabel(sc);
+    // The ghost sku holds sellable stock at the counted shelf but is never scanned.
+    await move({ skuKey: gh, type: 'INITIAL_STOCK', qty: 3, to: { location: a, bucket: 'Sellable' }, idempotencyKey: `live:cyc-ghost:${process.pid}` });
+
+    const s0 = await countsDb.createSession(pool, { kind: 'Cycle', actor: 'counter', blind: true });
+    assert.equal(s0.state, 'Open');
+    assert.equal(s0.blind, true, 'a count is blind by default (§7.3)');
+
+    // §7.2 panel 2 before panel 1: no shelf chosen yet.
+    await assert.rejects(() => countsDb.scan(pool, { sessionId: s0.id, barcode: unit, actor: 'counter' }), (e) => e.code === 'WMS_LOCATION_REQUIRED');
+    // An empty count cannot be submitted.
+    await assert.rejects(() => countsDb.submit(pool, { sessionId: s0.id, actor: 'counter' }), (e) => e.code === 'WMS_EMPTY_COUNT');
+
+    await countsDb.selectShelf(pool, { sessionId: s0.id, code: 'TST-A', actor: 'counter' });
+    // A stranger code is refused, not counted.
+    await assert.rejects(() => countsDb.scan(pool, { sessionId: s0.id, barcode: 'OFC9999999990', actor: 'counter' }), (e) => e.code === 'WMS_UNKNOWN_BARCODE');
+
+    const one = await countsDb.scan(pool, { sessionId: s0.id, barcode: unit, actor: 'counter' });
+    assert.equal(one.line.counted, 1, 'the one live label records the SKU at the shelf');
+    // The SAME label twice is a duplicate and must not inflate the count (§7.2).
+    await assert.rejects(() => countsDb.scan(pool, { sessionId: s0.id, barcode: unit, actor: 'counter' }), (e) => e.code === 'WMS_DUPLICATE_SCAN');
+
+    // removeOne drops the line back toward zero so an over-scan is correctable.
+    const back = await countsDb.removeOne(pool, { sessionId: s0.id, skuKey: sc, locationId: a, actor: 'counter' });
+    assert.equal(back.counted, 0);
+    // And the freed label may be read again now that its scan row was withdrawn.
+    const again = await countsDb.scan(pool, { sessionId: s0.id, barcode: unit, actor: 'counter' });
+    assert.equal(again.line.counted, 1, 're-scan allowed after removeOne withdrew the prior read');
+
+    // Blind: the system figure is hidden from the counter until submit.
+    const mid = await countsDb.getCount(pool, s0.id);
+    assert.equal(mid.lines.length, 1, 'one sku×shelf line');
+    assert.equal('expected' in mid.lines[0], false, 'blind hides the system number while open (§7.3)');
+
+    await countsDb.submit(pool, { sessionId: s0.id, actor: 'counter' });
+    const done = await countsDb.getCount(pool, s0.id);
+    assert.equal(done.session.state, 'Submitted');
+    assert.equal(done.lines[0].expected, 0, 'the system figure was snapshotted at submit (no stock was seeded for the scanned sku)');
+    const ghost = done.ghosts.find((g) => g.skuKey === gh);
+    assert.ok(ghost, 'an expected-but-uncounted sku surfaces as a ghost row (§7.3)');
+    assert.equal(ghost.missing, true);
+    assert.equal(ghost.difference, -3);
+
+    // A recount corrects beside the counter's number, never over it (§7.3). This is
+    // the schema-honest way a single-label SKU carries a quantity above one.
+    const rc = await countsDb.recount(pool, { sessionId: s0.id, skuKey: sc, locationId: a, recount: 4, actor: 'manager' });
+    assert.equal(rc.counted, 1, 'recount leaves the original scan intact');
+    assert.equal(rc.recount, 4);
+    assert.equal(rc.final, 4);
+
+    // Approving a cycle raises a Pending adjustment and changes no live stock (§7.1).
+    const before = await sellable(sc, a);
+    const appr = await countsDb.approve(pool, { sessionId: s0.id, actor: 'manager' });
+    assert.equal(appr.session.state, 'Approved');
+    assert.equal(appr.adjustmentsQueued, 1, 'the counted-vs-system difference is queued for §8.4');
+    assert.equal(await sellable(sc, a), before, 'a cycle approval moves no stock itself');
+    const adj = await exec('SELECT state, delta FROM wms_adjustments WHERE sku_key = $1', [sc]);
+    assert.equal(adj.rows.length, 1);
+    assert.equal(adj.rows[0].state, 'Pending');
+    assert.equal(Number(adj.rows[0].delta), 4, 'delta = final(4) - system(0)');
+
+    await clearCountFootprint([sc, gh]);
+});
+
+test('real database: a go-live count writes opening stock only through a second person (§7.1/§7.5)', { skip: SKIP }, async () => {
+    await ensureFixtures();
+    const b = await locId('TST-B');
+    const gs = `wms-test-${process.pid}-golive-1`;
+    await exec(`INSERT INTO manual_inventory (product_name, size, sku_key, quantity) VALUES ('GoLive Tee', 'M', $1, 0) ON CONFLICT (sku_key) DO NOTHING`, [gs]);
+
+    // A go-live is the one count that needs the count-mode flag raised (§7.4).
+    await assert.rejects(() => countsDb.createSession(pool, { kind: 'GoLive', actor: 'auditor', countMode: false }), (e) => e.code === 'WMS_COUNT_MODE_REQUIRED');
+    // It cannot run twice once one has been approved.
+    await assert.rejects(() => countsDb.createSession(pool, { kind: 'GoLive', actor: 'auditor', countMode: true, goLiveAlreadyApproved: true }), (e) => e.code === 'WMS_GOLIVE_ALREADY_APPROVED');
+
+    const label = await liveLabel(gs, 'auditor');
+    const sess = await countsDb.createSession(pool, { kind: 'GoLive', actor: 'auditor', countMode: true, goLiveAlreadyApproved: false });
+    await countsDb.selectShelf(pool, { sessionId: sess.id, code: 'TST-B', actor: 'auditor' });
+    await countsDb.scan(pool, { sessionId: sess.id, barcode: label, actor: 'auditor' });
+    await countsDb.submit(pool, { sessionId: sess.id, actor: 'auditor' });
+    // The true opening quantity is confirmed by the reviewer before approval.
+    await countsDb.recount(pool, { sessionId: sess.id, skuKey: gs, locationId: b, recount: 3, actor: 'manager' });
+
+    // The auditor who ran the count cannot approve their own go-live (§7.1).
+    await assert.rejects(() => countsDb.approve(pool, { sessionId: sess.id, actor: 'auditor' }), (e) => e.code === 'WMS_GOLIVE_SELF_APPROVAL' && e.status === 403);
+
+    // A second person approves and the opening balance equals the confirmed count (§7.5).
+    assert.equal(await sellable(gs, b), 0, 'nothing is written before approval');
+    const appr = await countsDb.approve(pool, { sessionId: sess.id, actor: 'manager' });
+    assert.equal(appr.movements, 1, 'one INITIAL_STOCK written for the one counted line');
+    assert.equal(await sellable(gs, b), 3, 'the go-live count became the opening sellable balance');
+    const mv = await exec("SELECT type, qty FROM wms_movements WHERE sku_key = $1 AND type = 'INITIAL_STOCK'", [gs]);
+    assert.equal(mv.rows.length, 1);
+    assert.equal(Number(mv.rows[0].qty), 3);
+
+    await clearCountFootprint([gs]);
+});
+
 test('real database: cleanup leaves the scratch schema usable', { skip: SKIP }, async () => {
     await ensureFixtures();
     // This is the teardown of the scratch data, not a business operation. The

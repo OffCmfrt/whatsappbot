@@ -335,6 +335,103 @@ CREATE TABLE IF NOT EXISTS wms_label_prints (
 CREATE INDEX IF NOT EXISTS idx_wms_label_prints_time ON wms_label_prints(at DESC);
 CREATE INDEX IF NOT EXISTS idx_wms_label_prints_sku  ON wms_label_prints(sku_key);
 
+
+-- @@WMS_STEP@@
+-- ------------------------------------------------------------
+-- 12. Count sessions — Phase 3 (plan §7). A physical count is how inventory
+--     "becomes true". The state machine is exactly Open → Submitted →
+--     Approved | Rejected (§7.1); current_location_id is the shelf being
+--     counted (curLoc) and nothing may scan before it is set (§7.2). blind
+--     defaults on so the counter never sees the number being verified (§7.3).
+--     sku_key stays the canonical join (Phase 1 amendment).
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS wms_count_sessions (
+    id                    SERIAL PRIMARY KEY,
+    no                    VARCHAR(24)  UNIQUE,
+    kind                  VARCHAR(12)  NOT NULL CHECK (kind IN ('Cycle','GoLive')),
+    state                 VARCHAR(12)  NOT NULL DEFAULT 'Open'
+                          CHECK (state IN ('Open','Submitted','Approved','Rejected')),
+    blind                 BOOLEAN      NOT NULL DEFAULT TRUE,
+    scope                 VARCHAR(255),
+    created_by            VARCHAR(120) NOT NULL,
+    current_location_id   INTEGER      REFERENCES wms_locations(id),
+    submitted_at          TIMESTAMP,
+    submitted_by          VARCHAR(120),
+    decided_at            TIMESTAMP,
+    decided_by            VARCHAR(120),
+    rejection_reason      VARCHAR(255),
+    created_at            TIMESTAMP    DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_wms_count_sessions_state ON wms_count_sessions(state);
+
+-- @@WMS_STEP@@
+-- ------------------------------------------------------------
+-- 13. Count lines — one row per SKU × shelf. counted is the counter's work and
+--     is never rewritten; recount sits beside it, so a correction names who
+--     entered it instead of becoming a cover-up (§7.3). final = recount ??
+--     counted. expected is the Sellable snapshot taken at submit and is only
+--     revealed once the count leaves Open (blind mode).
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS wms_count_lines (
+    id            SERIAL PRIMARY KEY,
+    session_id    INTEGER      NOT NULL REFERENCES wms_count_sessions(id),
+    sku_key       VARCHAR(255) NOT NULL REFERENCES manual_inventory(sku_key),
+    location_id   INTEGER      NOT NULL REFERENCES wms_locations(id),
+    expected      INTEGER,
+    counted       INTEGER      NOT NULL DEFAULT 0 CHECK (counted >= 0),
+    recount       INTEGER      CHECK (recount IS NULL OR recount >= 0),
+    recounted_by  VARCHAR(120),
+    UNIQUE (session_id, sku_key, location_id)
+);
+CREATE INDEX IF NOT EXISTS idx_wms_count_lines_session ON wms_count_lines(session_id);
+
+-- @@WMS_STEP@@
+-- ------------------------------------------------------------
+-- 14. Count scans — every unit read, kept. UNIQUE (session_id, barcode_value)
+--     IS the duplicate guard named in §7.2: a unit scanned twice is refused at
+--     the API, not summed. The same physical label may appear in two sessions
+--     (two counts of one shelf), so the guard is per session, not global
+--     (§21.16). sku_key is resolved from the barcode by barcodes-db.
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS wms_count_scans (
+    id            BIGSERIAL PRIMARY KEY,
+    session_id    INTEGER      NOT NULL REFERENCES wms_count_sessions(id),
+    barcode_value VARCHAR(13)  NOT NULL,
+    sku_key       VARCHAR(255) NOT NULL REFERENCES manual_inventory(sku_key),
+    location_id   INTEGER      NOT NULL REFERENCES wms_locations(id),
+    actor         VARCHAR(120) NOT NULL,
+    at            TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (session_id, barcode_value)
+);
+CREATE INDEX IF NOT EXISTS idx_wms_count_scans_session ON wms_count_scans(session_id);
+
+-- @@WMS_STEP@@
+-- ------------------------------------------------------------
+-- 15. Stock adjustments — the queue a Cycle count's discrepancies are raised
+--     into (§7.1 "raised as a Pending adjustment"). Approving them is §8.4 and
+--     is intentionally NOT wired here; the table exists so a count never
+--     silently rewrites live stock the way a bulk write would.
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS wms_adjustments (
+    id           SERIAL PRIMARY KEY,
+    no           VARCHAR(24) UNIQUE,
+    state        VARCHAR(12) NOT NULL DEFAULT 'Pending'
+                 CHECK (state IN ('Pending','Approved','Rejected')),
+    sku_key      VARCHAR(255) NOT NULL REFERENCES manual_inventory(sku_key),
+    location_id  INTEGER NOT NULL REFERENCES wms_locations(id),
+    bucket       VARCHAR(12) NOT NULL CHECK (bucket IN ('Sellable','Packing','QCHold','Damaged')),
+    system_qty   INTEGER,
+    counted_qty  INTEGER,
+    delta        INTEGER,
+    reason       VARCHAR(255) NOT NULL,
+    remarks      VARCHAR(255),
+    requested_by VARCHAR(120) NOT NULL,
+    decided_by   VARCHAR(120),
+    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_wms_adjustments_state ON wms_adjustments(state);
+CREATE INDEX IF NOT EXISTS idx_wms_adjustments_sku   ON wms_adjustments(sku_key);
+
 COMMIT;
 
 -- ============================================================
@@ -354,6 +451,10 @@ COMMIT;
 --
 -- Destructive removal — only when the tables hold nothing you want:
 --     DROP TABLE IF EXISTS wms_label_prints;
+--     DROP TABLE IF EXISTS wms_adjustments;
+--     DROP TABLE IF EXISTS wms_count_scans;
+--     DROP TABLE IF EXISTS wms_count_lines;
+--     DROP TABLE IF EXISTS wms_count_sessions;
 --     DROP TABLE IF EXISTS wms_barcodes;
 --     DROP TABLE IF EXISTS wms_stock_snapshot;
 --     DROP TABLE IF EXISTS wms_reservations;

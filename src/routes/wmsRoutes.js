@@ -44,6 +44,7 @@ const identity = require('../services/wms/identity');
 const wmsDb = require('../services/wms/wmsDb');
 const barcodesDb = require('../services/wms/barcodes-db');
 const labels = require('../services/wms/labels');
+const countsDb = require('../services/wms/counts-db');
 
 const API_VERSION = 'wms-phase1';
 
@@ -62,6 +63,7 @@ function createRouter(overrides = {}) {
         identity,
         barcodesDb,
         labels,
+        countsDb,
         isMissingTable: wmsDb.isMissingTable
     }, overrides);
 
@@ -518,6 +520,93 @@ function createRouter(overrides = {}) {
         });
         deps.logOperatorActivity(req, 'wms.reservation.release', String(body.orderRef || ''));
         res.json({ success: true, ...result });
+    }));
+
+    // ── stock counts (Phase 3, plan §7) ────────────────────────────────────
+    //
+    // Scanning a count records readings in wms_count_* and changes no live stock,
+    // so those routes are gated only by count.run (NOT opts.ledger) — a shelf can
+    // be counted while the ledger flag is still off. Approval is the one step that
+    // writes stock (GoLive INITIAL_STOCK) or queues adjustments, so it requires
+    // the ledger and the count.approve verb; a GoLive count additionally refuses
+    // its own author (§7.1).
+
+    router.get('/counts', wmsCan('count.run'), asyncRoute(async (req, res) => {
+        res.json({ success: true, items: await deps.countsDb.listSessions(deps.pool, { state: req.query.state || null, limit: req.query.limit }) });
+    }));
+
+    router.post('/counts', wmsCan('count.run'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        let goLiveAlreadyApproved = false;
+        if (body.kind === 'GoLive') {
+            const prior = await deps.pool.query("SELECT 1 FROM wms_count_sessions WHERE kind = 'GoLive' AND state = 'Approved' LIMIT 1");
+            goLiveAlreadyApproved = Boolean(prior.rows && prior.rows.length);
+        }
+        const session = await deps.countsDb.createSession(deps.pool, {
+            kind: body.kind, actor: req.wms.username,
+            blind: body.blind !== false, scope: body.scope,
+            countMode: req.wmsSettings.count_mode === true, goLiveAlreadyApproved
+        });
+        deps.logOperatorActivity(req, 'wms.count.create', `${session.no} ${session.kind}`);
+        res.status(201).json({ success: true, session });
+    }));
+
+    router.get('/counts/:id', wmsCan('count.run'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...(await deps.countsDb.getCount(deps.pool, Number(req.params.id))) });
+    }));
+
+    router.post('/counts/:id/shelf', wmsCan('count.run'), asyncRoute(async (req, res) => {
+        const location = await deps.countsDb.selectShelf(deps.pool, {
+            sessionId: Number(req.params.id), code: bodyOf(req).code || bodyOf(req).location, actor: req.wms.username
+        });
+        res.json({ success: true, location });
+    }));
+
+    router.post('/counts/:id/scan', wmsCan('count.run'), asyncRoute(async (req, res) => {
+        const result = await deps.countsDb.scan(deps.pool, {
+            sessionId: Number(req.params.id), barcode: bodyOf(req).barcode, actor: req.wms.username
+        });
+        res.json({ success: true, ...result });
+    }));
+
+    router.post('/counts/:id/remove-one', wmsCan('count.run'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const line = await deps.countsDb.removeOne(deps.pool, {
+            sessionId: Number(req.params.id), skuKey: body.skuKey, locationId: body.locationId, actor: req.wms.username
+        });
+        res.json({ success: true, line });
+    }));
+
+    router.post('/counts/:id/submit', wmsCan('count.run'), asyncRoute(async (req, res) => {
+        const session = await deps.countsDb.submit(deps.pool, { sessionId: Number(req.params.id), actor: req.wms.username });
+        deps.logOperatorActivity(req, 'wms.count.submit', String(session.no || req.params.id));
+        res.json({ success: true, session });
+    }));
+
+    router.post('/counts/:id/recount', wmsCan('count.approve'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const line = await deps.countsDb.recount(deps.pool, {
+            sessionId: Number(req.params.id), skuKey: body.skuKey, locationId: body.locationId,
+            recount: body.recount != null ? body.recount : body.final, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.count.recount', `${req.params.id} ${body.skuKey}`);
+        res.json({ success: true, line });
+    }));
+
+    router.post('/counts/:id/approve', wmsCan('count.approve', { ledger: true }), asyncRoute(async (req, res) => {
+        const result = await deps.countsDb.approve(deps.pool, { sessionId: Number(req.params.id), actor: req.wms.username });
+        // A go-live approval turns count mode off as part of itself (§7.1 / §7.4).
+        if (result.session.kind === 'GoLive') {
+            try { await deps.settings.setSetting(deps.pool, { key: 'count_mode', value: false, kind: 'boolean', actor: req.wms.username }); } catch (_) { /* non-fatal */ }
+        }
+        deps.logOperatorActivity(req, 'wms.count.approve', `${result.session.no} ${result.movements}m/${result.adjustmentsQueued}a`);
+        res.json({ success: true, ...result });
+    }));
+
+    router.post('/counts/:id/reject', wmsCan('count.approve'), asyncRoute(async (req, res) => {
+        const session = await deps.countsDb.reject(deps.pool, { sessionId: Number(req.params.id), actor: req.wms.username, reason: bodyOf(req).reason });
+        deps.logOperatorActivity(req, 'wms.count.reject', String(session.no || req.params.id));
+        res.json({ success: true, session });
     }));
 
     // ── shadow mode ────────────────────────────────────────────────────────
