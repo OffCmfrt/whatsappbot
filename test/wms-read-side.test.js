@@ -175,6 +175,29 @@ test('exchangesOverview reads exchange_dispatches and pages by id DESC (BIGSERIA
     assert.equal(page.nextCursor, '11', 'a full page yields the lowest id as the next cursor');
 });
 
+test('forecastOverview returns real Available/Physical but gates planning until wms_sales_history exists (§E/H)', async () => {
+    // catalogue read + the to_regclass('wms_sales_history') probe answering "no table".
+    const pool = fakePool([
+        { match: /FROM manual_inventory i/, rows: CATALOGUE_ROWS },
+        { match: /to_regclass/, rows: [{ reg: null }] }
+    ]);
+    const page = await readSide.forecastOverview(pool, { limit: 50 });
+    assert.equal(page.planningAvailable, false, 'no demand series table yet → planning gated');
+    assert.ok(page.reason, 'with an honest reason, never a fabricated suggestion (§H)');
+    assert.equal(page.rows.length, 3);
+    const am = page.rows.find((r) => r.skuKey === 'a-m');
+    assert.equal(am.available, 5, 'a-m sellable 8 − reserved 3 = available 5 (real ledger figure)');
+    assert.equal(am.physical, 11, 'physical = 8+1+0+2 (real)');
+    assert.equal(am.suggested, null, 'the reorder suggestion is null, not a made-up 0');
+    assert.equal(am.flag, null);
+    // Keyset on sku_key ASC (never OFFSET): a cursor drops everything at or before it.
+    const next = await readSide.forecastOverview(pool, { limit: 50, cursor: 'a-m' });
+    assert.deepEqual(next.rows.map((r) => r.skuKey), ['b-l', 'c-s'], 'rows after the sku_key cursor');
+    // A full page yields the last sku_key as the next cursor.
+    const p1 = await readSide.forecastOverview(pool, { limit: 2 });
+    assert.equal(p1.nextCursor, 'b-l', 'a full page emits the sku_key cursor');
+});
+
 // ── live Postgres: the aggregate SQL must actually run against a real schema ──
 
 const TEST_URL = process.env.WMS_TEST_DB_URL || '';
@@ -294,6 +317,28 @@ test('live: ordersOverview and exchangesOverview run their real SQL against the 
     await livePool.query('DELETE FROM exchange_dispatches');
     await livePool.query('DELETE FROM exchange_dispatch_batches');
     await livePool.query('DELETE FROM store_shoppers');
+});
+
+test('live: forecastOverview reads real Available/Physical and honestly gates planning (§E/H)', { skip: LIVE_SKIP }, async () => {
+    // manual_inventory + the ledger tables were provisioned by the dashboard live
+    // test earlier in this file (sequential, same pool). Ensure the catalogue row.
+    await livePool.query(`CREATE TABLE IF NOT EXISTS manual_inventory (
+        id SERIAL PRIMARY KEY, product_name VARCHAR(255) NOT NULL, category VARCHAR(100),
+        size VARCHAR(10) NOT NULL, sku_key VARCHAR(255) UNIQUE NOT NULL, quantity INTEGER DEFAULT 0,
+        reorder_level INTEGER DEFAULT 0, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`);
+    await livePool.query(`INSERT INTO manual_inventory (product_name, size, sku_key, quantity, reorder_level)
+        VALUES ('Live Prod', 'M', 'live-fc-m', 3, 5) ON CONFLICT (sku_key) DO NOTHING`);
+
+    const page = await readSide.forecastOverview(livePool, { limit: 100 });
+    // wms_sales_history is not created by the Phase 1–3 schema → planning stays gated.
+    assert.equal(page.planningAvailable, false, 'no demand series table in Phase 4 → planning gated, not faked');
+    assert.ok(page.reason);
+    const row = page.rows.find((r) => r.skuKey === 'live-fc-m');
+    assert.ok(row, 'the live catalogue SKU is listed');
+    assert.ok(Number.isInteger(row.available) && Number.isInteger(row.physical), 'Available/Physical are real integers off the ledger');
+    assert.equal(row.suggested, null, 'no fabricated reorder suggestion');
+    assert.ok(page.nextCursor === null || typeof page.nextCursor === 'string', 'keyset cursor (sku_key) or null — never an OFFSET');
+    await livePool.query(`DELETE FROM manual_inventory WHERE sku_key = 'live-fc-m'`);
 });
 
 test.after(async () => { if (livePool) await livePool.end(); });

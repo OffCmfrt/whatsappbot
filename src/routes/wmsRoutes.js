@@ -46,6 +46,7 @@ const barcodesDb = require('../services/wms/barcodes-db');
 const labels = require('../services/wms/labels');
 const countsDb = require('../services/wms/counts-db');
 const readSide = require('../services/wms/readSide');
+const reports = require('../services/wms/reports');
 
 const API_VERSION = 'wms-phase1';
 
@@ -66,6 +67,7 @@ function createRouter(overrides = {}) {
         labels,
         countsDb,
         readSide,
+        reports,
         isMissingTable: wmsDb.isMissingTable
     }, overrides);
 
@@ -289,6 +291,29 @@ function createRouter(overrides = {}) {
             status: req.query.status, carrier: req.query.carrier, label: req.query.label
         });
         res.json(Object.assign({ success: true }, page));
+    }));
+
+    // Phase 4D read side. Forecast = ledger-backed Available/Physical now, planning
+    // figures gated on the Phase 5 series (§H: no fabricated suggestions).
+    router.get('/forecast', wmsCan('forecast.edit'), asyncRoute(async (req, res) => {
+        const page = await deps.readSide.forecastOverview(deps.pool, {
+            limit: req.query.limit, cursor: req.query.cursor
+        });
+        res.json(Object.assign({ success: true }, page));
+    }));
+
+    /** The report catalogue (§12): name, group and whether its source exists yet. */
+    router.get('/reports', wmsCan('reports.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, reports: deps.reports.listReports() });
+    }));
+
+    /** One report, built live. { columns, rows, totalRows } or { available:false }. */
+    router.get('/reports/:name', wmsCan('reports.view'), asyncRoute(async (req, res) => {
+        const out = await deps.reports.runReport(deps.pool, req.params.name, req.query);
+        if (out === null) {
+            throw Object.assign(new Error('No such report.'), { code: 'WMS_UNKNOWN_REPORT', status: 404 });
+        }
+        res.json(Object.assign({ success: true }, out));
     }));
 
     router.get('/skus/:skuKey', wmsCan('catalog.view'), asyncRoute(async (req, res) => {

@@ -297,4 +297,61 @@ async function exchangesOverview(dbPool, opts = {}) {
     }
 }
 
-module.exports = { dashboardSnapshot, catalogueBalances, ordersOverview, exchangesOverview };
+/**
+ * Forecast & reorder read side (plan §11.1 / §14).
+ *
+ * The Available/Physical columns come from the live four-bucket ledger and are
+ * always real. The planning columns (daily demand, sigma, on-order, uplift,
+ * safety stock, reorder point, suggested, flag) are produced by the already-built
+ * calculateForecast() ENGINE, but that engine needs a demand series sourced from
+ * wms_sales_history, open quantities from wms_purchase_order_lines and uplift
+ * from wms_demand_events — none of which are provisioned until Phase 5. Rather
+ * than fabricate zeros for those (§H), the read side reports planningAvailable:
+ * false and leaves the planning cells null until the planning tables land.
+ *
+ * §E keyset: rows are ordered by sku_key ASC and paged with a sku_key cursor
+ * (never OFFSET). Nothing is written; the reorder suggestion is read-only here —
+ * creating a PO from a selection is a Phase 5 write.
+ */
+async function forecastOverview(dbPool, opts = {}) {
+    const limit = Math.min(Math.max(Number(opts.limit) || 50, 1), 200);
+    const cursor = typeof opts.cursor === 'string' && opts.cursor ? opts.cursor : null;
+
+    const client = await dbPool.connect();
+    let skus;
+    try {
+        skus = await catalogueBalances(client);
+    } finally {
+        client.release();
+    }
+
+    // Does a demand series exist yet? Only if the Phase 5 planning table is there.
+    let planningAvailable = false;
+    let reason = 'The demand series, purchase-order pipeline and demand events are Phase 5 planning data — reorder suggestions appear once they are built.';
+    try {
+        const probe = await dbPool.connect();
+        try {
+            const t = await probe.query("SELECT to_regclass('public.wms_sales_history') AS reg");
+            planningAvailable = !!(t.rows && t.rows[0] && t.rows[0].reg);
+        } finally { probe.release(); }
+    } catch (_) { planningAvailable = false; }
+    if (planningAvailable) reason = null;
+
+    const sorted = skus.slice().sort((a, b) => (a.skuKey < b.skuKey ? -1 : a.skuKey > b.skuKey ? 1 : 0));
+    const window = cursor ? sorted.filter((s) => s.skuKey > cursor) : sorted;
+    const page = window.slice(0, limit);
+    const rows = page.map((s) => ({
+        skuKey: s.skuKey, productName: s.productName, size: s.size,
+        available: s.available, physical: s.physical,
+        // Planning figures: only real once calculateForecast() has a series to read.
+        dailyDemand: null, sigma: null, onOrder: null, eventMultiplier: null,
+        leadTime: null, daysOfCover: null, safetyStock: null, reorderPoint: null,
+        demandLeadReview: null, suggested: null, flag: null
+    }));
+    const last = page[page.length - 1];
+    const nextCursor = (page.length === limit && last) ? last.skuKey : null;
+
+    return { planningAvailable, reason, rows, limit, nextCursor };
+}
+
+module.exports = { dashboardSnapshot, catalogueBalances, ordersOverview, exchangesOverview, forecastOverview };

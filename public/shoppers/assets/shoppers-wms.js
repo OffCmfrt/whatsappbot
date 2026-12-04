@@ -72,15 +72,15 @@
         { id: 'station', label: 'Packing station', group: 'Orders and packing', gate: 'pack.orders', implemented: false },
         { id: 'exceptions', label: 'Exceptions', group: 'Orders and packing', gate: 'pack.supervise', implemented: false },
         { id: 'videos', label: 'Packing videos', group: 'Orders and packing', gate: 'video.view', implemented: false },
-        { id: 'forecast', label: 'Forecast and reorder', group: 'Planning', gate: 'forecast.edit', implemented: false },
+        { id: 'forecast', label: 'Forecast and reorder', group: 'Planning', gate: 'forecast.edit', implemented: true },
         { id: 'purchase-orders', label: 'Purchase orders', group: 'Planning', gate: 'po.edit', implemented: false },
         { id: 'manufacturers', label: 'Manufacturers', group: 'Planning', gate: 'po.edit', implemented: false },
         { id: 'demand-events', label: 'Demand events', group: 'Planning', gate: 'forecast.edit', implemented: false },
-        { id: 'reports', label: 'Reports', group: 'Insight', gate: 'reports.view', implemented: false },
+        { id: 'reports', label: 'Reports', group: 'Insight', gate: 'reports.view', implemented: true },
         { id: 'performance', label: 'Packer performance', group: 'Insight', gate: 'reports.view', implemented: false },
         { id: 'audit', label: 'Audit log', group: 'Insight', gate: 'audit.view', implemented: false },
         { id: 'users', label: 'Users and roles', group: 'Admin', gate: 'users.manage', implemented: false },
-        { id: 'config', label: 'Settings', group: 'Admin', gate: 'config.edit', implemented: false },
+        { id: 'config', label: 'Settings', group: 'Admin', gate: 'config.edit', implemented: true },
         { id: 'integrations', label: 'Integrations', group: 'Admin', gate: 'config.edit', implemented: false }
     ];
 
@@ -624,15 +624,198 @@
             });
         }
 
+        // ── Phase 4D: forecast / reports / settings ────────────────────────
+
+        // CSV of exactly what is on screen (§I.10). Raw cell values, unformatted.
+        function csvCell(v) {
+            var s = (v === null || v === undefined) ? '' : String(v);
+            return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+        }
+        function buildCsv(cols, rows) {
+            var head = (cols || []).map(function (c) { return csvCell(c.label || c.key); }).join(',');
+            var body = (rows || []).map(function (r) {
+                return (cols || []).map(function (c) { return csvCell(r[c.key]); }).join(',');
+            }).join('\n');
+            return body ? head + '\n' + body : head;
+        }
+        function downloadCsv(name, csv) {
+            state._lastCsv = csv;
+            if (typeof Blob === 'undefined' || !doc || !doc.createElement) return;
+            try {
+                var blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+                var url = (typeof URL !== 'undefined' && URL.createObjectURL) ? URL.createObjectURL(blob) : '';
+                var a = doc.createElement('a');
+                a.setAttribute('href', url); a.setAttribute('download', name + '.csv');
+                doc.body && doc.body.appendChild(a);
+                if (typeof a.click === 'function') a.click();
+                setTimeout(function () { a.parentNode && a.parentNode.removeChild(a); }, 0);
+            } catch (e) { /* download unavailable in this context */ }
+        }
+
+        function mountForecast(container) {
+            var card = h('div', { class: 'ict-card' });
+            var banner = h('div');
+            var tableHost = h('div');
+            var moreHost = h('div', { class: 'wms-more' });
+            card.appendChild(banner); card.appendChild(tableHost); card.appendChild(moreHost);
+            container.appendChild(card);
+            var cursor = null, acc = [], loading = false;
+            // §11.1 14-column planner, condensed to the decision columns. Available/
+            // Physical are real from the ledger; the planning cells read '—' until the
+            // Phase 5 demand series exists (§H: never a fabricated suggestion).
+            var cols = [
+                { key: 'skuKey', label: 'SKU' },
+                { key: 'productName', label: 'Product' },
+                { key: 'available', label: 'Available', align: 'right', render: function (r) { return fmtQty(r.available); } },
+                { key: 'physical', label: 'Physical', align: 'right', render: function (r) { return fmtQty(r.physical); } },
+                { key: 'onOrder', label: 'On order', align: 'right', render: function (r) { return fmtQty(r.onOrder); } },
+                { key: 'dailyDemand', label: 'Daily sales', align: 'right', render: function (r) { return fmtQty(r.dailyDemand); } },
+                { key: 'suggested', label: 'Suggested', align: 'right', render: function (r) { return fmtQty(r.suggested); } },
+                { key: 'flag', label: 'Flag', render: function (r) { return r.flag || '—'; } }
+            ];
+            function render() {
+                tableHost.textContent = '';
+                tableHost.appendChild(tbl(cols, acc, { empty: 'No SKUs in the catalogue yet.' }));
+            }
+            function load(reset) {
+                if (loading) return Promise.resolve();
+                if (reset) { cursor = null; acc = []; }
+                loading = true; moreHost.textContent = 'Loading…';
+                var qs = 'limit=50' + (!reset && cursor ? ('&cursor=' + encodeURIComponent(cursor)) : '');
+                return api('/forecast?' + qs).then(function (d) {
+                    acc = acc.concat(d.rows || []);
+                    cursor = d.nextCursor || null;
+                    var planning = d.planningAvailable !== false;
+                    banner.textContent = '';
+                    if (!planning && d.reason) banner.appendChild(h('div', { class: 'wms-note', text: 'Reorder planning pending — ' + d.reason }));
+                    moreHost.textContent = '';
+                    render();
+                    if (cursor) {
+                        var b = h('button', { class: 'ict-btn', type: 'button', text: 'Load more' });
+                        b.addEventListener('click', function () { load(false); });
+                        moreHost.appendChild(b);
+                    }
+                    state._forecast = { planning: planning, rows: acc, reason: d.reason || null };
+                }, function (err) {
+                    moreHost.textContent = '';
+                    toast((err && err.message) || 'Could not load the forecast.', 'bad');
+                }).finally(function () { loading = false; });
+            }
+            load(true);
+        }
+
+        function mountReports(container) {
+            var card = h('div', { class: 'ict-card' });
+            var picker = h('select', { class: 'ict-input', 'aria-label': 'Report' });
+            var body = h('div');
+            card.appendChild(h('div', { class: 'wms-toolbar' }, [h('label', { text: 'Report' }), picker]));
+            card.appendChild(body);
+            container.appendChild(card);
+
+            function open(slug) {
+                body.textContent = '';
+                body.appendChild(h('div', { class: 'wms-empty', text: 'Building report…' }));
+                api('/reports/' + encodeURIComponent(slug)).then(function (d) {
+                    body.textContent = '';
+                    if (d && d.available === false) {
+                        // §H: an unbuilt data source reads as unavailable, not an empty table.
+                        body.appendChild(h('div', { class: 'wms-unavailable' }, [
+                            h('div', { class: 'wms-unavailable-title', text: 'Not yet supported' }),
+                            h('p', { text: d.reason || 'This report needs data that lands in a later phase.' })
+                        ]));
+                        state._report = null;
+                        return;
+                    }
+                    var cols = d.columns || [], rows = d.rows || [];
+                    var csv = buildCsv(cols, rows);
+                    var head = h('div', { class: 'wms-report-head' });
+                    head.appendChild(h('div', { class: 'wms-report-title', text: d.name || slug }));
+                    head.appendChild(h('div', { class: 'wms-report-meta', text: (d.totalRows != null ? d.totalRows : rows.length) + ' rows · generated ' + fmtDate(d.generatedAt) }));
+                    var actions = h('div', { class: 'wms-report-actions' });
+                    var exp = h('button', { class: 'ict-btn', type: 'button', text: 'Export CSV' });
+                    exp.addEventListener('click', function () { downloadCsv(slug, csv); toast('Exported ' + rows.length + ' rows.', 'ok'); });
+                    var pr = h('button', { class: 'ict-btn', type: 'button', text: 'Print' });
+                    pr.addEventListener('click', function () { if (win.print) win.print(); else toast('Printing runs in the browser.', 'info'); });
+                    actions.appendChild(exp); actions.appendChild(pr);
+                    head.appendChild(actions);
+                    body.appendChild(head);
+                    body.appendChild(tbl(cols, rows, { empty: 'No rows in this range.' }));
+                    state._report = { slug: slug, name: d.name || slug, columns: cols, rows: rows, csv: csv };
+                }, function (err) {
+                    body.textContent = '';
+                    toast((err && err.message) || 'Could not build that report.', 'bad');
+                });
+            }
+            picker.addEventListener('change', function () { open(picker.value); });
+            api('/reports').then(function (d) {
+                var list = d.reports || [];
+                var groups = {};
+                list.forEach(function (r) { (groups[r.group] = groups[r.group] || []).push(r); });
+                Object.keys(groups).forEach(function (g) {
+                    var og = h('optgroup', { label: g });
+                    groups[g].forEach(function (r) { og.appendChild(h('option', { value: r.slug, text: r.available ? r.label : r.label + ' — later phase' })); });
+                    picker.appendChild(og);
+                });
+                var first = list.filter(function (r) { return r.available; })[0];
+                if (first) { picker.value = first.slug; open(first.slug); }
+                else body.appendChild(h('div', { class: 'wms-empty', text: 'No reports are available for this installation yet.' }));
+            }, function (err) {
+                body.appendChild(h('div', { class: 'wms-empty', text: (err && err.message) || 'Could not load the report list.' }));
+            });
+        }
+
+        // §18 operational values + the two production flags. Phase 4 is read side: the
+        // configuration is DISPLAYED (live effective values), never written here, and
+        // the enable flags are shown off — a Phase 4 screen cannot flip production (§H).
+        function mountSettings(container) {
+            var card = h('div', { class: 'ict-card' });
+            var body = h('div');
+            card.appendChild(h('div', { class: 'wms-section-title', text: 'Settings' }));
+            card.appendChild(body);
+            container.appendChild(card);
+            body.appendChild(h('div', { class: 'wms-empty', text: 'Loading settings…' }));
+            var VALUES = [
+                ['default_buffer', 'Default Shopify buffer (units withheld per SKU)'],
+                ['scan_debounce_ms', 'Duplicate-scan debounce (ms)'],
+                ['idle_minutes', 'Session → idle (minutes)'],
+                ['heartbeat_seconds', 'Station poll interval (seconds)'],
+                ['retention_hours', 'Video retention (hours)'],
+                ['lead_time_days', 'Default lead time (days)'],
+                ['review_days', 'Review period (days)'],
+                ['safety_z', 'Service-level z'],
+                ['sigma_window_days', 'Demand window (days)']
+            ];
+            api('/settings').then(function (d) {
+                body.textContent = '';
+                var s = d.settings || {};
+                var rows = VALUES.map(function (l) { return { label: l[1], key: l[0], value: s[l[0]] }; });
+                body.appendChild(tbl([
+                    { key: 'label', label: 'Setting' },
+                    { key: 'value', label: 'Effective value', align: 'right', render: function (r) { return (r.value === undefined || r.value === null) ? '—' : String(r.value); } }
+                ], rows, {}));
+                body.appendChild(h('div', { class: 'wms-section-title', text: 'Production flags (read-only)' }));
+                var flags = [
+                    { label: 'WMS ledger enabled', value: s.wms_ledger_enabled ? 'Enabled' : 'Off' },
+                    { label: 'Shadow mirror enabled', value: s.wms_mirror_enabled ? 'Enabled' : 'Off' }
+                ];
+                body.appendChild(tbl([{ key: 'label', label: 'Flag' }, { key: 'value', label: 'State' }], flags, {}));
+                body.appendChild(h('p', { class: 'wms-note', text: 'These are the live effective values. Editing settings and managing stations is a Phase 5 write.' }));
+                state._settings = s;
+            }, function (err) {
+                body.textContent = '';
+                toast((err && err.message) || 'Could not load settings.', 'bad');
+            });
+        }
+
         var SCREENS = {
             counts: mountCounts,
             dashboard: mountDashboard,
             products: mountProducts,
             orders: mountOrders,
-            exchanges: mountExchanges
-            // forecast/reports/config land in Phase 4D; until then their routes are
-            // implemented:false and a visit falls through to the honest unavailable
-            // panel, never a stub.
+            exchanges: mountExchanges,
+            forecast: mountForecast,
+            reports: mountReports,
+            config: mountSettings
         };
 
         function renderRoute(id) {

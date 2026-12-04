@@ -81,9 +81,12 @@ test('the sidebar hides unimplemented routes and drops a group with nothing visi
     // reports.view surfaces the built Dashboard, doubles as the catalog.view alias
     // for Products (§14), and still carries the always-on Orders and packing group.
     const viewer = Wms.sidebarGroups(['reports.view']);
-    assert.deepEqual(viewer.map((g) => g.group), ['Overview', 'Catalogue', 'Orders and packing']);
+    // reports.view also unlocks the built Reports screen (Insight), but NOT the
+    // unbuilt Packer performance that shares the same gate (§G hides it).
+    assert.deepEqual(viewer.map((g) => g.group), ['Overview', 'Catalogue', 'Orders and packing', 'Insight']);
     assert.deepEqual(viewer[0].routes.map((r) => r.id), ['dashboard']);
     assert.deepEqual(viewer[1].routes.map((r) => r.id), ['products']);
+    assert.deepEqual(viewer[3].routes.map((r) => r.id), ['reports']);
 });
 
 test('capsFromMatrix derives capabilities from the live /permissions/matrix (§ reuse, no new auth)', () => {
@@ -450,3 +453,87 @@ test('exchanges screen renders dispatch rows from the live table via the shared 
     assert.ok(find(main, (n) => n.textContent === 'REQ-9') && find(main, (n) => n.textContent === '42007'), 'dispatch request + AWB render');
     assert.equal(find(main, (n) => n.textContent === 'Load more'), null, 'no Load more when nextCursor is null');
 });
+
+test('forecast screen renders ledger-backed Available/Physical and gates planning until Phase 5 (§E/H)', async () => {
+    const dom = makeDom(['wmsSidebar', 'wmsMain']);
+    const urls = [];
+    const shell = Wms.createWms({
+        document: dom, location: { hash: '' }, storage: { getItem: () => 'tok' },
+        fetch: (url) => {
+            urls.push(url);
+            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+                success: true, planningAvailable: false,
+                reason: 'The demand series is imported in Phase 5.',
+                rows: [{ skuKey: 'o197-black-m', productName: 'O197', available: 5, physical: 7, onOrder: null, dailyDemand: null, suggested: null, flag: null }],
+                nextCursor: null
+            }) });
+        }
+    });
+    shell.state.caps = ['forecast.edit'];
+    shell.renderRoute('forecast');
+    await flush(); await flush();
+    assert.ok(urls[0].includes('/forecast?limit=50') && !/offset/i.test(urls[0]), 'forecast pages by cursor, never OFFSET (§E)');
+    const main = dom.getElementById('wmsMain');
+    assert.ok(find(main, (n) => n.textContent === 'o197-black-m'), 'the SKU renders');
+    assert.ok(find(main, (n) => n.textContent === '5') && find(main, (n) => n.textContent === '7'), 'Available/Physical are real ledger numbers');
+    assert.ok(find(main, (n) => n.textContent === '—'), 'the un-sourced suggested figure reads an em dash, not a fabricated 0 (§H)');
+    assert.match(shell.state._forecast.reason, /demand series is imported in Phase 5/, 'the pending reason surfaces');
+    assert.equal(shell.state._forecast.planning, false);
+});
+
+test('reports screen builds a data-backed report and exports the same rows shown (§I.10)', async () => {
+    const dom = makeDom(['wmsSidebar', 'wmsMain']);
+    const urls = [];
+    const R = (b) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(b) });
+    const shell = Wms.createWms({
+        document: dom, location: { hash: '' }, storage: { getItem: () => 'tok' },
+        fetch: (url) => {
+            urls.push(url);
+            if (/\/reports\/sales-velocity/.test(url)) return R({ success: true, available: false, reason: 'Requires sales history (Phase 5).' });
+            if (/\/reports\/current-inventory/.test(url)) return R({ success: true, available: true, name: 'Current inventory', columns: [{ key: 'skuKey', label: 'SKU' }, { key: 'available', label: 'Available', align: 'right' }], rows: [{ skuKey: 'a-m', available: 5 }, { skuKey: 'b-l', available: 0 }], totalRows: 2, generatedAt: new Date().toISOString() });
+            if (/\/reports$/.test(url)) return R({ success: true, reports: [{ slug: 'current-inventory', label: 'Current inventory', group: 'Position', available: true }, { slug: 'sales-velocity', label: 'Sales velocity', group: 'Planning', available: false }] });
+            return R({ success: true });
+        }
+    });
+    shell.state.caps = ['reports.view'];
+    shell.renderRoute('reports');
+    await flush(); await flush(); await flush();
+    assert.ok(urls.some((u) => /\/reports$/.test(u)), 'the screen first loads the report catalogue');
+    const rep = shell.state._report;
+    assert.ok(rep && rep.slug === 'current-inventory', 'the first available report is built');
+    assert.equal(rep.csv, 'SKU,Available\na-m,5\nb-l,0', 'CSV holds exactly the on-screen rows/values (§I.10)');
+    const main = dom.getElementById('wmsMain');
+    assert.ok(find(main, (n) => n.textContent === 'a-m') && find(main, (n) => n.textContent === '5'), 'the report table renders the live rows');
+    assert.ok(find(main, (n) => n.textContent === 'Export CSV') && find(main, (n) => n.textContent === 'Print'), 'export and print controls are present');
+    // A Phase 5/6 report reads "not yet supported", never an empty fabricated table (§H).
+    const picker = find(main, (n) => n.tagName === 'select');
+    picker.value = 'sales-velocity'; picker.fire('change');
+    await flush(); await flush();
+    assert.equal(shell.state._report, null, 'an unavailable report stores no rows');
+    assert.ok(find(dom.getElementById('wmsMain'), (n) => n.textContent === 'Not yet supported'), 'the unavailable panel shows');
+});
+
+test('settings screen displays the §18 values and production flags read-only (§H: no write UI)', async () => {
+    const dom = makeDom(['wmsSidebar', 'wmsMain']);
+    const urls = [];
+    const shell = Wms.createWms({
+        document: dom, location: { hash: '' }, storage: { getItem: () => 'tok' },
+        fetch: (url) => {
+            urls.push(url);
+            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ success: true, settings: { default_buffer: 2, scan_debounce_ms: 800, lead_time_days: 8, sigma_window_days: 60, wms_ledger_enabled: false, wms_mirror_enabled: false }, defaults: {} }) });
+        }
+    });
+    shell.state.caps = ['config.edit'];
+    shell.renderRoute('config');
+    await flush(); await flush();
+    assert.ok(urls[0].includes('/settings'), 'settings reads the existing /settings endpoint (no new auth)');
+    const main = dom.getElementById('wmsMain');
+    const allText = []; (function walk(n) { if (n._text) allText.push(n._text); (n.children || []).forEach(walk); })(main);
+    const joined = allText.join(' ');
+    assert.match(joined, /Default Shopify buffer/);
+    assert.ok(find(main, (n) => n.textContent === '2'), 'the buffer value renders');
+    assert.match(joined, /Production flags \(read-only\)/, 'flags are labelled read-only');
+    assert.equal(find(main, (n) => n.tagName === 'input'), null, 'Phase 4 settings is display-only — no write fields (§H)');
+    assert.equal((allText.filter((t) => t === 'Off')).length, 2, 'both production flags show Off');
+});
+

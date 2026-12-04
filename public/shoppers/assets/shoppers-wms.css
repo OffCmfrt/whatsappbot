@@ -200,6 +200,19 @@
 /* focus ring must never be removed — the scanner lands here (§16.3) */
 #wmsApp :focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 
+/* Phase 4D: report + settings + forecast framing (§16 monochrome — severity by shape/word) */
+.wms-section-title { font-family: Outfit, sans-serif; font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: var(--wms-muted); margin: 1.2rem 0 .6rem; }
+.wms-note { font-size: .85rem; color: var(--wms-muted); margin: .6rem 0; padding: .5rem .7rem; background: var(--wms-raised); border-left: 3px solid var(--wms-line); border-radius: 6px; }
+.wms-unavailable { padding: 1rem 1.1rem; background: var(--wms-raised); border: 1px solid var(--wms-line); border-radius: 10px; margin: .4rem 0; }
+.wms-unavailable-title { font-family: Outfit, sans-serif; font-weight: 600; margin-bottom: .3rem; }
+.wms-unavailable p { margin: 0; color: var(--wms-muted); font-size: .88rem; }
+.wms-report-head { display: flex; align-items: baseline; gap: .8rem; flex-wrap: wrap; margin-bottom: .8rem; }
+.wms-report-title { font-family: Outfit, sans-serif; font-size: 1.1rem; font-weight: 600; }
+.wms-report-meta { font-size: .8rem; color: var(--wms-muted); }
+.wms-report-actions { margin-left: auto; display: flex; gap: .5rem; }
+.wms-report-actions .ict-btn { font-family: Inter, sans-serif; font-size: .85rem; padding: .4rem .8rem; background: var(--wms-raised); color: var(--wms-text); border: 1px solid var(--wms-line); border-radius: 8px; cursor: pointer; }
+.wms-report-actions .ict-btn:hover { border-color: #fff; }
+
 /* print: hide chrome, expand tables, stamp footer (§16.3) */
 @media print {
     #wmsSidebar, #wmsToggle, .wms-toasts, .inv-header { display: none !important; }
