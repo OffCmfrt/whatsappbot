@@ -67,17 +67,21 @@ test('can(): any, the catalog.view alias, and direct checks (§14)', () => {
 });
 
 test('the sidebar hides unimplemented routes and drops a group with nothing visible (§14/G)', () => {
-    // A receiver (count.run only) sees just Stock counts under Warehouse.
+    // Orders and Exchanges carry the plan's 'any' gate and are now built, so they
+    // appear for EVERY signed-in operator. A receiver (count.run only) sees Stock
+    // counts under Warehouse plus the always-on Orders and packing group.
     const groups = Wms.sidebarGroups(['count.run']);
-    assert.deepEqual(groups.map((g) => g.group), ['Warehouse']);
+    assert.deepEqual(groups.map((g) => g.group), ['Warehouse', 'Orders and packing']);
     assert.deepEqual(groups[0].routes.map((r) => r.id), ['counts']);
-    // A role that holds only an unimplemented capability sees nothing (no empty
-    // headings): audit.view is gated on the still-unbuilt Audit screen.
-    assert.deepEqual(Wms.sidebarGroups(['audit.view']), []);
-    // Phase 4B: reports.view now surfaces the built Dashboard, and doubles as the
-    // catalog.view alias that surfaces Products (§14 alias honoured).
+    assert.deepEqual(groups[1].routes.map((r) => r.id), ['orders', 'exchanges']);
+    // Empty headings are dropped: a role holding only audit.view (unbuilt) still
+    // sees the 'any' screens and NOTHING else — every other group is absent.
+    const auditOnly = Wms.sidebarGroups(['audit.view']);
+    assert.deepEqual(auditOnly.map((g) => g.group), ['Orders and packing']);
+    // reports.view surfaces the built Dashboard, doubles as the catalog.view alias
+    // for Products (§14), and still carries the always-on Orders and packing group.
     const viewer = Wms.sidebarGroups(['reports.view']);
-    assert.deepEqual(viewer.map((g) => g.group), ['Overview', 'Catalogue']);
+    assert.deepEqual(viewer.map((g) => g.group), ['Overview', 'Catalogue', 'Orders and packing']);
     assert.deepEqual(viewer[0].routes.map((r) => r.id), ['dashboard']);
     assert.deepEqual(viewer[1].routes.map((r) => r.id), ['products']);
 });
@@ -101,8 +105,10 @@ test('parseHash resolves known routes and ignores junk; default lands on a visib
     assert.equal(Wms.parseHash('/dashboard'), 'dashboard');
     assert.equal(Wms.parseHash('#/made-up'), null);
     assert.equal(Wms.parseHash(''), null);
-    assert.equal(Wms.defaultRouteId(['count.run']), 'counts', 'the only visible screen is the landing');
-    assert.equal(Wms.defaultRouteId([]), null);
+    assert.equal(Wms.defaultRouteId(['count.run']), 'counts', 'Warehouse precedes Orders so a receiver still lands on Stock counts');
+    // With no capabilities at all the 'any' screens still show, so the bare landing
+    // route is the first of them (Orders), never a blank screen.
+    assert.equal(Wms.defaultRouteId([]), 'orders');
 });
 
 // ── shared api() ───────────────────────────────────────────────────────────
@@ -395,4 +401,52 @@ test('products screen uses cursor pagination (appends, never OFFSET) and a Load 
     assert.ok(find(main, (n) => n.textContent === 'a-m'), 'earlier rows are preserved');
     assert.ok(find(main, (n) => n.textContent === 'c-s'), 'the next page appended without a reload');
     assert.equal(find(main, (n) => n.textContent === 'Load more'), null, 'the control disappears once nextCursor is null');
+});
+
+test('orders screen is open to every operator (any gate) and pages by cursor (§C/D/E)', async () => {
+    const dom = makeDom(['wmsSidebar', 'wmsMain']);
+    const urls = [];
+    const page1 = { success: true, rows: [{ orderId: 'OFC-1001', name: 'Asha', status: 'confirmed', orderTotal: 1999, createdAt: new Date().toISOString() }, { orderId: 'OFC-1002', name: 'Bilal', status: 'pending', orderTotal: null, createdAt: new Date().toISOString() }], nextCursor: '16|OFC-1002' };
+    const page2 = { success: true, rows: [{ orderId: 'OFC-1003', name: 'Chen', status: 'confirmed', orderTotal: 500, createdAt: new Date().toISOString() }], nextCursor: null };
+    const shell = Wms.createWms({
+        document: dom, location: { hash: '' }, storage: { getItem: () => 'tok' },
+        fetch: (url) => {
+            urls.push(url);
+            const body = /cursor=/.test(url) ? page2 : page1;
+            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+        }
+    });
+    shell.state.caps = []; // even a capability-less operator may open Orders (gate 'any')
+    shell.renderRoute('orders');
+    await flush(); await flush();
+    assert.ok(urls[0].includes('/orders?limit=50') && !/offset/i.test(urls[0]), 'orders list requests with cursor pagination, no offset');
+    const main = dom.getElementById('wmsMain');
+    assert.ok(find(main, (n) => n.textContent === 'OFC-1001'), 'a live order row renders');
+    assert.ok(find(main, (n) => n.textContent === '₹1,999'), 'the order total renders as money');
+    assert.ok(find(main, (n) => n.textContent === '—'), 'a null total renders an em dash, not a fabricated 0 (§H)');
+    const more = find(main, (n) => n.attrs && /ict-btn/.test(n.attrs.class || '') && n.textContent === 'Load more');
+    assert.ok(more, 'Load more shows while a nextCursor exists');
+    more.fire('click');
+    await flush(); await flush();
+    assert.ok(/cursor=16%7COFC-1002|cursor=16\|OFC-1002/.test(urls[1]), 'page two carries the opaque cursor');
+    assert.ok(find(dom.getElementById('wmsMain'), (n) => n.textContent === 'OFC-1003'), 'page two appended');
+});
+
+test('exchanges screen renders dispatch rows from the live table via the shared api (§E)', async () => {
+    const dom = makeDom(['wmsSidebar', 'wmsMain']);
+    const urls = [];
+    const shell = Wms.createWms({
+        document: dom, location: { hash: '' }, storage: { getItem: () => 'tok' },
+        fetch: (url) => {
+            urls.push(url);
+            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ success: true, rows: [{ id: '5', requestId: 'REQ-9', orderId: 'OFC-2001', carrier: 'delhivery', status: 'pickup_booked', awb: '42007', batch: '2026-12-05 · delhivery', labelState: 'ready' }], nextCursor: null }) });
+        }
+    });
+    shell.state.caps = [];
+    shell.renderRoute('exchanges');
+    await flush(); await flush();
+    assert.ok(urls[0].includes('/exchanges?'), 'the exchanges screen hits /exchanges through the shared api()');
+    const main = dom.getElementById('wmsMain');
+    assert.ok(find(main, (n) => n.textContent === 'REQ-9') && find(main, (n) => n.textContent === '42007'), 'dispatch request + AWB render');
+    assert.equal(find(main, (n) => n.textContent === 'Load more'), null, 'no Load more when nextCursor is null');
 });

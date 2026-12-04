@@ -128,6 +128,53 @@ test('the ledger-check panel reflects reconcile() (clean vs mismatch)', async ()
     assert.equal(dirty.panels.ledgerCheck.differences, 2);
 });
 
+// ── Phase 4C: the orders / exchanges read side (live hub tables) ─────────────
+
+test('ordersOverview reads store_shoppers, dedupes to one row per order and paginates by keyset cursor (§E)', async () => {
+    const base = new Date('2026-12-05T10:00:00Z').getTime();
+    const orderRows = [
+        { order_id: 'OFC-3', name: 'Chen', status: 'confirmed', order_total: '500.00', created_at: new Date(base - 3000).toISOString() },
+        { order_id: 'OFC-2', name: 'Bilal', status: 'pending', order_total: null, created_at: new Date(base - 2000).toISOString() }
+    ];
+    const pool = fakePool([{ match: /FROM store_shoppers s/, rows: orderRows }]);
+    const page = await readSide.ordersOverview(pool, { limit: 2 });
+    assert.equal(page.rows.length, 2);
+    assert.equal(page.rows[0].orderId, 'OFC-3');
+    assert.equal(page.rows[0].orderTotal, 500, 'a numeric total is coerced');
+    assert.equal(page.rows[1].orderTotal, null, 'a null total stays null (never a fabricated 0, §H)');
+    // A full page returns a nextCursor; the last row's created_at|order_id.
+    assert.ok(page.nextCursor && /\|OFC-2$/.test(page.nextCursor), 'keyset cursor carries the boundary');
+    // No OFFSET is used anywhere in the statement.
+    let sawOffset = false;
+    const spy = { connect: async () => ({ query: async (sql, params) => { if (/OFFSET/i.test(sql)) sawOffset = true; return { rows: orderRows, rowCount: orderRows.length }; }, release() {} }) };
+    await readSide.ordersOverview(spy, { limit: 2 });
+    assert.equal(sawOffset, false, 'orders list never issues OFFSET (§E)');
+});
+
+test('ordersOverview keyset stops on a partial page and forwards status/search filters', async () => {
+    const orderRows = [{ order_id: 'OFC-9', status: 'confirmed', created_at: new Date().toISOString() }];
+    let seenParams = null;
+    const pool = { connect: async () => ({ query: async (sql, params) => { seenParams = params; return { rows: orderRows, rowCount: orderRows.length }; }, release() {} }) };
+    const page = await readSide.ordersOverview(pool, { limit: 50, status: 'confirmed', search: 'OFC' });
+    assert.equal(page.nextCursor, null, 'a short page means there is no further cursor');
+    assert.deepEqual([seenParams[0], seenParams[1]], ['confirmed', 'OFC'], 'filters are bound as parameters, not interpolated');
+});
+
+test('exchangesOverview reads exchange_dispatches and pages by id DESC (BIGSERIAL keyset, §E)', async () => {
+    const exRows = [
+        { id: '12', request_id: 'REQ-12', active: true, label_state: 'ready', snapshot_order: undefined, order_number: 'OFC-500', carrier: 'delhivery', status: 'pickup_booked', awb: '42007', batch_code: 'EXB-AAA', created_at: new Date().toISOString() },
+        { id: '11', request_id: 'REQ-11', active: true, label_state: 'unchecked', order_number: 'OFC-499', carrier: 'ekart', status: 'scheduled', awb: '', batch_code: 'EXB-AAA', created_at: new Date().toISOString() }
+    ];
+    let sqlSeen = '';
+    const pool = { connect: async () => ({ query: async (sql) => { sqlSeen = sql; return { rows: exRows, rowCount: exRows.length }; }, release() {} }) };
+    const page = await readSide.exchangesOverview(pool, { limit: 2 });
+    assert.equal(page.rows[0].orderId, 'OFC-500', 'the snapshot order_number is unpacked');
+    assert.equal(page.rows[0].awb, '42007');
+    assert.ok(/FROM exchange_dispatches d/.test(sqlSeen) && !/OFFSET/i.test(sqlSeen), 'dispatches are read with keyset, never OFFSET');
+    assert.ok(/ORDER BY d\.id DESC/.test(sqlSeen), 'ordered by id DESC for the keyset');
+    assert.equal(page.nextCursor, '11', 'a full page yields the lowest id as the next cursor');
+});
+
 // ── live Postgres: the aggregate SQL must actually run against a real schema ──
 
 const TEST_URL = process.env.WMS_TEST_DB_URL || '';
@@ -163,6 +210,90 @@ test('live: dashboardSnapshot runs its SQL on a real schema and reconciles', { s
     // reconcile() ran for real.
     assert.equal(snap.panels.ledgerCheck.available, true);
     assert.ok(Number.isFinite(snap.panels.ledgerCheck.movements));
+});
+
+test('live: ordersOverview and exchangesOverview run their real SQL against the hub tables (§E keyset, no OFFSET)', { skip: LIVE_SKIP }, async () => {
+    // Minimal mirrors of the two production tables these screens read. Neither is
+    // written to — Phase 4 is read-only (§H); these fixtures just prove the SQL.
+    await livePool.query(`CREATE TABLE IF NOT EXISTS store_shoppers (
+        id TEXT PRIMARY KEY, order_id TEXT NOT NULL, phone VARCHAR(20), name VARCHAR(255),
+        email VARCHAR(255), status VARCHAR(50), order_total NUMERIC(12,2), payment_method VARCHAR(50),
+        delivery_type VARCHAR(50), source VARCHAR(50), items_json TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`);
+    await livePool.query(`CREATE TABLE IF NOT EXISTS exchange_dispatch_batches (
+        id BIGSERIAL PRIMARY KEY, batch_code VARCHAR(60) UNIQUE, custom_name VARCHAR(160),
+        kind VARCHAR(40), created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`);
+    await livePool.query(`CREATE TABLE IF NOT EXISTS exchange_dispatches (
+        id BIGSERIAL PRIMARY KEY, request_id TEXT, booking_key TEXT, identity VARCHAR(80),
+        snapshot JSONB, batch_id BIGINT REFERENCES exchange_dispatch_batches(id),
+        active BOOLEAN DEFAULT TRUE, label_state VARCHAR(30), seen_scan BOOLEAN DEFAULT FALSE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`);
+    await livePool.query('DROP TABLE IF EXISTS _rs_live_probe'); // no-op guard
+
+    await livePool.query('BEGIN');
+    try {
+        await livePool.query('DELETE FROM exchange_dispatches');
+        await livePool.query('DELETE FROM exchange_dispatch_batches');
+        await livePool.query('DELETE FROM store_shoppers');
+        // OFC-DUP has two rows; the newest updated_at must win (dedup).
+        const seed = [
+            ['s1', 'OFC-2001', 'Asha', 'confirmed', 1999.5, '2026-12-01 10:00', '2026-12-01 12:00'],
+            ['s2', 'OFC-DUP', 'stale', 'pending', 100, '2026-12-02 09:00', '2026-12-02 09:00'],
+            ['s3', 'OFC-DUP', 'fresh', 'confirmed', 500, '2026-12-02 09:00', '2026-12-02 18:00'],
+            ['s4', 'OFC-2002', 'Bala', 'pending', null, '2026-12-03 09:00', '2026-12-03 09:00']
+        ];
+        for (const r of seed) {
+            await livePool.query(
+                `INSERT INTO store_shoppers (id, order_id, name, status, order_total, created_at, updated_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+                [r[0], r[1], r[2], r[3], r[4], r[5], r[6]]);
+        }
+        const batch = await livePool.query(
+            `INSERT INTO exchange_dispatch_batches (batch_code, custom_name, kind) VALUES ('EXB-LIVE','Live batch','replacement') RETURNING id`);
+        const batchId = batch.rows[0].id;
+        for (let i = 1; i <= 3; i++) {
+            await livePool.query(
+                `INSERT INTO exchange_dispatches (request_id, snapshot, batch_id, label_state, created_at)
+                 VALUES ($1, $2::jsonb, $3, $4, CURRENT_TIMESTAMP)`,
+                ['REQ-L' + i, JSON.stringify({ order_number: 'OFC-300' + i, carrier: 'delhivery', status: 'pickup_booked', awb: '4200' + i }), batchId, i === 2 ? 'ready' : 'unchecked']);
+        }
+        await livePool.query('COMMIT');
+    } catch (e) { await livePool.query('ROLLBACK'); throw e; }
+
+    // Orders: dedup collapses OFC-DUP to the fresh row; nothing is fabricated.
+    const all = await readSide.ordersOverview(livePool, { limit: 50 });
+    const dup = all.rows.filter((r) => r.orderId === 'OFC-DUP');
+    assert.equal(dup.length, 1, 'duplicate order rows collapse to one');
+    assert.equal(dup[0].status, 'confirmed', 'the latest updated_at wins');
+    const nullTotal = all.rows.find((r) => r.orderId === 'OFC-2002');
+    assert.equal(nullTotal.orderTotal, null, 'a null total stays null, never 0 (§H)');
+
+    // Keyset: a full page yields a cursor; the next page must not repeat the boundary row.
+    const p1 = await readSide.ordersOverview(livePool, { limit: 2 });
+    assert.equal(p1.rows.length, 2);
+    assert.ok(p1.nextCursor && /\|/.test(p1.nextCursor), 'real keyset cursor emitted');
+    const p2 = await readSide.ordersOverview(livePool, { limit: 2, cursor: p1.nextCursor });
+    const overlap = p2.rows.filter((r) => p1.rows.some((q) => q.orderId === r.orderId));
+    assert.equal(overlap.length, 0, 'the next page never repeats a row');
+
+    // Status filter is applied for real (bound, not interpolated).
+    const confirmed = await readSide.ordersOverview(livePool, { status: 'confirmed', limit: 50 });
+    assert.ok(confirmed.rows.every((r) => r.status === 'confirmed'), 'status filter works on live data');
+
+    // Exchanges: snapshot unpacked, id-DESC keyset, no OFFSET.
+    const ex = await readSide.exchangesOverview(livePool, { limit: 2 });
+    assert.equal(ex.rows.length, 2);
+    assert.equal(ex.rows[0].orderId, 'OFC-3003', 'highest id first, snapshot order unpacked');
+    assert.equal(ex.rows[0].batch, 'Live batch', 'the batch join resolves');
+    assert.ok(ex.nextCursor && /^\d+$/.test(ex.nextCursor), 'id-DESC cursor emitted');
+    const ex2 = await readSide.exchangesOverview(livePool, { limit: 2, cursor: ex.nextCursor });
+    const exOverlap = ex2.rows.filter((r) => ex.rows.some((q) => q.id === r.id));
+    assert.equal(exOverlap.length, 0, 'dispatch keyset never repeats');
+
+    // Cleanup so a rerun starts from a known state.
+    await livePool.query('DELETE FROM exchange_dispatches');
+    await livePool.query('DELETE FROM exchange_dispatch_batches');
+    await livePool.query('DELETE FROM store_shoppers');
 });
 
 test.after(async () => { if (livePool) await livePool.end(); });

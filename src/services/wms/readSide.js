@@ -197,4 +197,104 @@ async function dashboardSnapshot(dbPool, deps = {}) {
     };
 }
 
-module.exports = { dashboardSnapshot, catalogueBalances };
+/**
+ * Orders read side (plan §14, screen "order list, detail, label/courier events").
+ *
+ * This is the LIVE Shoppers Hub data, read exactly the way the admin list already
+ * reads it — one row per order_id (the latest shopper row wins, mirroring the
+ * proven de-duplication in src/routes/adminRoutes.js). It writes nothing and
+ * changes no order logic (§H). Keyset pagination on (created_at, order_id) DESC
+ * is used instead of OFFSET (§E).
+ */
+async function ordersOverview(dbPool, opts = {}) {
+    const limit = Math.min(Math.max(Number(opts.limit) || 50, 1), 200);
+    const status = typeof opts.status === 'string' && /^[a-z_]{2,20}$/i.test(opts.status) ? opts.status : null;
+    const search = typeof opts.search === 'string' && opts.search.trim() ? opts.search.trim().slice(0, 80) : null;
+    // cursor = "<epochMs>|<order_id>"; empty on the first page.
+    let cursorTs = null, cursorId = null;
+    if (typeof opts.cursor === 'string' && opts.cursor.indexOf('|') !== -1) {
+        const parts = opts.cursor.split('|');
+        const ms = Number(parts[0]);
+        if (Number.isFinite(ms)) { cursorTs = new Date(ms); cursorId = parts[1] || null; }
+    }
+    const client = await dbPool.connect();
+    try {
+        const params = [status, search, cursorTs, cursorId, limit];
+        const res = await client.query(
+            `WITH latest AS (
+                SELECT s.order_id, s.name, s.phone, s.status, s.payment_method, s.order_total,
+                       s.delivery_type, s.source, s.created_at, s.updated_at
+                  FROM store_shoppers s
+                  INNER JOIN (SELECT order_id, MAX(updated_at) AS mu FROM store_shoppers GROUP BY order_id) lat
+                    ON lat.order_id = s.order_id AND lat.mu = s.updated_at
+                 WHERE ($1::text IS NULL OR s.status = $1)
+                   AND ($2::text IS NULL OR s.order_id ILIKE '%'||$2||'%' OR COALESCE(s.name,'') ILIKE '%'||$2||'%')
+             )
+             SELECT * FROM latest
+              WHERE ($3::timestamp IS NULL OR created_at < $3 OR (created_at = $3 AND order_id < $4))
+              ORDER BY created_at DESC, order_id DESC
+              LIMIT $5`, params);
+        const rows = (res.rows || []).map((r) => ({
+            orderId: r.order_id, name: r.name, phone: r.phone, status: r.status,
+            paymentMethod: r.payment_method, orderTotal: r.order_total != null ? Number(r.order_total) : null,
+            deliveryType: r.delivery_type, source: r.source,
+            createdAt: r.created_at ? new Date(r.created_at).toISOString() : null
+        }));
+        const last = rows[rows.length - 1];
+        const nextCursor = (rows.length === limit && last && last.createdAt)
+            ? (new Date(last.createdAt).getTime() + '|' + last.orderId) : null;
+        return { rows, limit, nextCursor };
+    } finally {
+        client.release();
+    }
+}
+
+/**
+ * Exchanges read side (plan §14, screen "exchange requests, replacement orders").
+ *
+ * Reads the existing exchange_dispatches table joined to its batch, unpacking the
+ * carrier snapshot fields the dispatch service already relies on. Read-only, keyset
+ * on the monotonic BIGSERIAL id (§E). No dispatch is created or mutated (§H).
+ */
+async function exchangesOverview(dbPool, opts = {}) {
+    const limit = Math.min(Math.max(Number(opts.limit) || 50, 1), 200);
+    const status = typeof opts.status === 'string' && /^[a-z_]{2,20}$/i.test(opts.status) ? opts.status : null;
+    const carrier = typeof opts.carrier === 'string' && /^[a-z_]{2,20}$/i.test(opts.carrier) ? opts.carrier : null;
+    const label = typeof opts.label === 'string' && /^[a-z_]{2,20}$/i.test(opts.label) ? opts.label : null;
+    const cursorId = opts.cursor && /^\d{1,15}$/.test(String(opts.cursor)) ? String(opts.cursor) : null;
+    const client = await dbPool.connect();
+    try {
+        const params = [status, carrier, label, cursorId, limit];
+        const res = await client.query(
+            `SELECT d.id, d.request_id, d.active, d.label_state, d.seen_scan, d.created_at,
+                    d.snapshot->>'order_number' AS order_number,
+                    d.snapshot->>'carrier'      AS carrier,
+                    d.snapshot->>'status'       AS status,
+                    d.snapshot->>'awb'          AS awb,
+                    d.snapshot->>'dispatched_at' AS dispatched_at,
+                    b.batch_code, b.custom_name, b.kind
+               FROM exchange_dispatches d
+               LEFT JOIN exchange_dispatch_batches b ON b.id = d.batch_id
+              WHERE ($1::text IS NULL OR d.snapshot->>'status' = $1)
+                AND ($2::text IS NULL OR d.snapshot->>'carrier' = $2)
+                AND ($3::text IS NULL OR d.label_state = $3)
+                AND ($4::text IS NULL OR d.id::text < $4)
+              ORDER BY d.id DESC
+              LIMIT $5`, params);
+        const rows = (res.rows || []).map((r) => ({
+            id: String(r.id), requestId: r.request_id, orderId: r.order_number,
+            carrier: r.carrier, status: r.status, awb: r.awb, active: r.active,
+            labelState: r.label_state, seenScan: r.seen_scan,
+            batch: r.custom_name || r.batch_code || null,
+            dispatchedAt: r.dispatched_at || null,
+            createdAt: r.created_at ? new Date(r.created_at).toISOString() : null
+        }));
+        const last = rows[rows.length - 1];
+        const nextCursor = (rows.length === limit && last) ? last.id : null;
+        return { rows, limit, nextCursor };
+    } finally {
+        client.release();
+    }
+}
+
+module.exports = { dashboardSnapshot, catalogueBalances, ordersOverview, exchangesOverview };

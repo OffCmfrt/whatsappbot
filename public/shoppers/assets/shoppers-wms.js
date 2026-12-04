@@ -67,8 +67,8 @@
         { id: 'transfers', label: 'Transfers', group: 'Warehouse', gate: 'stock.transfer', implemented: false },
         { id: 'counts', label: 'Stock counts', group: 'Warehouse', gate: 'count.run', implemented: true },
         { id: 'adjustments', label: 'Adjustments', group: 'Warehouse', gate: 'adjustment.request', implemented: false },
-        { id: 'orders', label: 'Orders', group: 'Orders and packing', gate: 'any', implemented: false },
-        { id: 'exchanges', label: 'Exchanges', group: 'Orders and packing', gate: 'any', implemented: false },
+        { id: 'orders', label: 'Orders', group: 'Orders and packing', gate: 'any', implemented: true },
+        { id: 'exchanges', label: 'Exchanges', group: 'Orders and packing', gate: 'any', implemented: true },
         { id: 'station', label: 'Packing station', group: 'Orders and packing', gate: 'pack.orders', implemented: false },
         { id: 'exceptions', label: 'Exceptions', group: 'Orders and packing', gate: 'pack.supervise', implemented: false },
         { id: 'videos', label: 'Packing videos', group: 'Orders and packing', gate: 'video.view', implemented: false },
@@ -519,13 +519,120 @@
             load(true);
         }
 
+        // A reusable cursor-paginated list screen: a toolbar of controls, a table,
+        // and a "Load more" that requests by opaque cursor (never OFFSET). Shared by
+        // Orders and Exchanges so both honour the same pagination contract (§E).
+        function mountCursorList(container, cfg) {
+            var card = h('div', { class: 'ict-card' });
+            var bar = h('div', { class: 'wms-toolbar' });
+            var controls = [];
+            if (cfg.search) {
+                var input = h('input', { type: 'search', class: 'ict-input', placeholder: cfg.searchPlaceholder || 'Search…', 'aria-label': 'Search' });
+                var go = h('button', { class: 'ict-btn', type: 'button', text: 'Search' });
+                bar.appendChild(input); bar.appendChild(go); controls.push({ el: input, key: 'search' });
+            }
+            if (cfg.filters) {
+                cfg.filters.forEach(function (f) {
+                    var sel = h('select', { class: 'ict-input', 'aria-label': f.label });
+                    sel.appendChild(h('option', { value: '', text: f.label + ': all' }));
+                    (f.options || []).forEach(function (o) { sel.appendChild(h('option', { value: o.value, text: o.label })); });
+                    bar.appendChild(sel); controls.push({ el: sel, key: f.key });
+                });
+            }
+            var tableHost = h('div');
+            var moreHost = h('div', { class: 'wms-more' });
+            card.appendChild(bar); card.appendChild(tableHost); card.appendChild(moreHost);
+            container.appendChild(card);
+
+            var cursor = null, acc = [], loading = false;
+            function queryState() {
+                var q = 'limit=50';
+                controls.forEach(function (c) {
+                    var v = (c.el.value || '').trim();
+                    if (v) q += '&' + c.key + '=' + encodeURIComponent(v);
+                });
+                return q;
+            }
+            function render() {
+                tableHost.textContent = '';
+                tableHost.appendChild(tbl(cfg.cols, acc, { empty: cfg.empty || 'Nothing to show.', click: cfg.click }));
+            }
+            function load(reset) {
+                if (loading) return Promise.resolve();
+                if (reset) { cursor = null; acc = []; }
+                loading = true; moreHost.textContent = 'Loading…';
+                var qs = queryState() + (!reset && cursor ? ('&cursor=' + encodeURIComponent(cursor)) : '');
+                return api(cfg.path + '?' + qs).then(function (d) {
+                    acc = acc.concat((cfg.map ? (d.rows || []).map(cfg.map) : (d.rows || [])));
+                    cursor = d.nextCursor || null;
+                    moreHost.textContent = '';
+                    render();
+                    if (cursor) {
+                        var b = h('button', { class: 'ict-btn', type: 'button', text: 'Load more' });
+                        b.addEventListener('click', function () { load(false); });
+                        moreHost.appendChild(b);
+                    }
+                }, function (err) {
+                    moreHost.textContent = '';
+                    toast((err && err.message) || ('Could not load ' + cfg.path + '.'), 'bad');
+                }).finally(function () { loading = false; });
+            }
+            var searchCtl = controls.filter(function (c) { return c.key === 'search'; })[0];
+            if (searchCtl) {
+                var run = function () { load(true); };
+                go.addEventListener('click', run);
+                searchCtl.el.addEventListener('keydown', function (e) { if (e && e.key === 'Enter') run(); });
+            }
+            controls.forEach(function (c) { if (c.el.tagName === 'select') c.el.addEventListener('change', function () { load(true); }); });
+            load(true);
+        }
+
+        function mountOrders(container) {
+            mountCursorList(container, {
+                path: '/orders', empty: 'No orders match these filters.',
+                search: true, searchPlaceholder: 'Order number or name…',
+                filters: [{ key: 'status', label: 'Status', options: [
+                    { value: 'pending', label: 'Pending' }, { value: 'confirmed', label: 'Confirmed' },
+                    { value: 'cancelled', label: 'Cancelled' }
+                ] }],
+                cols: [
+                    { key: 'orderId', label: 'Order' },
+                    { key: 'name', label: 'Customer' },
+                    { key: 'status', label: 'Status' },
+                    { key: 'paymentMethod', label: 'Payment' },
+                    { key: 'orderTotal', label: 'Total', align: 'right', render: function (r) { return r.orderTotal == null ? '—' : fmtMoney(r.orderTotal); } },
+                    { key: 'createdAt', label: 'Placed', render: function (r) { return fmtDate(r.createdAt); } }
+                ]
+            });
+        }
+
+        function mountExchanges(container) {
+            mountCursorList(container, {
+                path: '/exchanges', empty: 'No exchange dispatches yet.',
+                filters: [{ key: 'label', label: 'Label', options: [
+                    { value: 'unchecked', label: 'Unchecked' }, { value: 'ready', label: 'Ready' }, { value: 'failed', label: 'Failed' }
+                ] }],
+                cols: [
+                    { key: 'requestId', label: 'Request' },
+                    { key: 'orderId', label: 'Order' },
+                    { key: 'carrier', label: 'Carrier' },
+                    { key: 'status', label: 'Status' },
+                    { key: 'awb', label: 'AWB' },
+                    { key: 'batch', label: 'Batch' },
+                    { key: 'labelState', label: 'Label' }
+                ]
+            });
+        }
+
         var SCREENS = {
             counts: mountCounts,
             dashboard: mountDashboard,
-            products: mountProducts
-            // orders/exchanges/forecast/reports/config land in Phase 4C–4D; until
-            // then their routes are implemented:false and this map has no entry, so
-            // a visit falls through to the honest unavailable panel, never a stub.
+            products: mountProducts,
+            orders: mountOrders,
+            exchanges: mountExchanges
+            // forecast/reports/config land in Phase 4D; until then their routes are
+            // implemented:false and a visit falls through to the honest unavailable
+            // panel, never a stub.
         };
 
         function renderRoute(id) {

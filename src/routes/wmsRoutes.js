@@ -169,6 +169,22 @@ function createRouter(overrides = {}) {
         };
     }
 
+    // The server-side twin of the plan's navigation gate 'any': every authenticated,
+    // active WMS operator passes; there is no dotted verb to hold. It still loads the
+    // identity (401/403 like wmsCan) and the settings, but skips roleHasPermission,
+    // because 'any' is deliberately not a real capability in the matrix (§D reuse).
+    function wmsAny() {
+        return async (req, res, next) => {
+            try {
+                req.wms = await loadWmsIdentity(req);
+                req.wmsSettings = await deps.settings.loadSettings(deps.pool);
+                return next();
+            } catch (err) {
+                return fail(res, err, 'Could not check your WMS permissions.');
+            }
+        };
+    }
+
     // ── meta ───────────────────────────────────────────────────────────────
 
     /** Health/flag probe. Needs a login, no verb. */
@@ -255,6 +271,24 @@ function createRouter(overrides = {}) {
             reconcile: deps.reconcile, settings: req.wmsSettings
         });
         res.json(Object.assign({ success: true }, snapshot));
+    }));
+
+    // Phase 4C read side. Gate 'any' — every signed-in WMS operator reads the live
+    // order/exchange queue they already work with. Pure reads, keyset-paginated.
+    router.get('/orders', wmsAny(), asyncRoute(async (req, res) => {
+        const page = await deps.readSide.ordersOverview(deps.pool, {
+            limit: req.query.limit, cursor: req.query.cursor,
+            status: req.query.status, search: req.query.search
+        });
+        res.json(Object.assign({ success: true }, page));
+    }));
+
+    router.get('/exchanges', wmsAny(), asyncRoute(async (req, res) => {
+        const page = await deps.readSide.exchangesOverview(deps.pool, {
+            limit: req.query.limit, cursor: req.query.cursor,
+            status: req.query.status, carrier: req.query.carrier, label: req.query.label
+        });
+        res.json(Object.assign({ success: true }, page));
     }));
 
     router.get('/skus/:skuKey', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
