@@ -139,7 +139,7 @@
                         .then(function (res) { state.hasShelf = true; banner('Shelf set: ' + res.location.code, 'ok'); return refresh().then(function () { return res; }); });
                 }
                 if (action.kind === 'unit') {
-                    return api('/counts/' + state.session.id + '/scan', { method: 'POST', body: { barcode: code } })
+                    return api('/counts/' + state.session.id + '/scan', { method: 'POST', body: { barcode: code, idempotencyKey: meta.idempotencyKey } })
                         .then(function (res) { banner('Counted ' + res.skuKey, 'ok'); return refresh().then(function () { return res; }); });
                 }
                 if (action.kind === 'refused') { banner(action.reason, 'warn'); return Promise.resolve({ refused: true, reason: action.reason }); }

@@ -387,11 +387,11 @@ CREATE INDEX IF NOT EXISTS idx_wms_count_lines_session ON wms_count_lines(sessio
 
 -- @@WMS_STEP@@
 -- ------------------------------------------------------------
--- 14. Count scans — every unit read, kept. UNIQUE (session_id, barcode_value)
---     IS the duplicate guard named in §7.2: a unit scanned twice is refused at
---     the API, not summed. The same physical label may appear in two sessions
---     (two counts of one shelf), so the guard is per session, not global
---     (§21.16). sku_key is resolved from the barcode by barcodes-db.
+-- 14. Count scans — every accepted read is kept as one row. Barcodes are SKU-
+--     level labels (§6.2), so identical units share one barcode and re-reading
+--     it is legitimately another unit: counted increments once per distinct scan
+--     event. UNIQUE (session_id, idempotency_key) stores a network retry of one
+--     read exactly once (§7.2). sku_key is resolved from the barcode by barcodes-db.
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS wms_count_scans (
     id            BIGSERIAL PRIMARY KEY,
@@ -401,9 +401,17 @@ CREATE TABLE IF NOT EXISTS wms_count_scans (
     location_id   INTEGER      NOT NULL REFERENCES wms_locations(id),
     actor         VARCHAR(120) NOT NULL,
     at            TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE (session_id, barcode_value)
+    idempotency_key VARCHAR(160)
 );
 CREATE INDEX IF NOT EXISTS idx_wms_count_scans_session ON wms_count_scans(session_id);
+-- Idempotent, additive repair for databases created before scan idempotency: the
+-- old per-value duplicate guard is retired and replaced by a per-event key, so
+-- repeated scans of one SKU label count separate units while a replayed scan
+-- event is written exactly once. Historical rows are preserved (NULL key).
+ALTER TABLE wms_count_scans ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(160);
+ALTER TABLE wms_count_scans DROP CONSTRAINT IF EXISTS wms_count_scans_session_id_barcode_value_key;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_wms_count_scan_idem ON wms_count_scans(session_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_wms_count_scans_barcode ON wms_count_scans(session_id, barcode_value);
 
 -- @@WMS_STEP@@
 -- ------------------------------------------------------------

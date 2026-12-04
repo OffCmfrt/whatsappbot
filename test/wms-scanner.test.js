@@ -52,7 +52,7 @@ test('a fast burst ending with Enter is a scan and reaches submit', async () => 
     assert.equal(h.submits.length, 1);
     assert.equal(h.submits[0].code, SKU_CODE);
     assert.equal(h.submits[0].meta.route, Scanner.ROUTES.SKU);
-    assert.equal(h.submits[0].meta.idempotencyKey, 'scan:' + SKU_CODE, 'the read carries an idempotency key (§6.5)');
+    assert.match(h.submits[0].meta.idempotencyKey, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/, 'the read carries a unique event id (UUID) for retry safety (§6.5)');
     assert.deepEqual(h.acks.map((a) => a.status), ['Read']);
 });
 
@@ -98,6 +98,7 @@ test('the same unit after the debounce window is counted again', async () => {
     h.scan(SKU_CODE, 5000);
     await h.drain();
     assert.equal(h.submits.length, 2, 'outside the window it is a genuine second unit');
+    assert.notEqual(h.submits[0].meta.idempotencyKey, h.submits[1].meta.idempotencyKey, 'two accepted reads get two distinct event ids, so each counts a unit (§7.2)');
 });
 
 test('paste is suppressed and never treated as a physical read', async () => {
@@ -128,6 +129,8 @@ test('an offline read is buffered and replayed on flush with its key', async () 
     const res = await h.scanner.flush();
     assert.equal(res.replayed, 1);
     assert.equal(h.scanner.queueLength(), 0);
+    assert.equal(h.submits.length, 2, 'the offline read was attempted, queued then replayed');
+    assert.equal(h.submits[0].meta.idempotencyKey, h.submits[1].meta.idempotencyKey, 'the retry reuses the exact same event id, so the server cannot double-count it (§6.5)');
 });
 
 test('reset drops a half-entered burst', async () => {

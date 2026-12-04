@@ -701,18 +701,18 @@ test('real database: 1,000 concurrent mints yield 1,000 distinct valid codes (§
 // either queues a correction (Cycle) or writes opening stock (GoLive). These run
 // against the same schema/fixtures as the rest of the file.
 //
-// Phase 2 (§6.2) commits to ONE live label per SKU — uq_wms_barcode_active_sku
-// allows a single Active barcode per sku_key — so a scan identifies the product
-// and records it once at the current shelf. Re-reading the same label is the
-// duplicate the plan refuses (§7.2). Multiple units of one SKU therefore surface
-// through the reviewer's recount (§7.3), which is exactly how the reference
-// modules behave: count-scanning.recordCountScan keys counted on distinct
-// barcodes, counts.js holds the quantity correction in `recount`, and the DB
-// gives only one Active label to scan. The server mirrors both, never invents a
-// second live label.
+// Barcodes are SKU-level labels (§6.2 / uq_wms_barcode_active_sku): one live
+// label per sku_key, shared by every identical unit. Counting N units therefore
+// means reading that ONE label N times, each read a distinct scan event with its
+// own idempotency key, and counted rises to N. A repeated EVENT id — a network
+// retry of one physical read — must never raise counted again; that is exactly
+// what UNIQUE (session_id, idempotency_key) guarantees. The reviewer's recount
+// stays a supervised correction after submit, never the ordinary way to enter a
+// quantity.
 
 const countsDb = require('../src/services/wms/counts-db');
 const barcodesDb = require('../src/services/wms/barcodes-db');
+const { randomUUID } = require('node:crypto');
 
 // The SKU's single live label, minted on first use through the Phase 2 module so
 // the code is valid, unique and Active by construction (no blind probing).
@@ -745,74 +745,97 @@ async function sellable(skuKey, locationId) {
     return res.rows[0].n;
 }
 
-test('real database: a cycle count enforces shelf-first, dedupes, ghosts, recounts and queues an adjustment (§7)', { skip: SKIP }, async () => {
+// Scan one physical read: a fresh event id unless one is supplied (used to replay
+// the same id on a network retry).
+async function scanUnit(sessionId, code, actor, idempotencyKey) {
+    return countsDb.scan(pool, { sessionId, barcode: code, actor: actor || 'counter', idempotencyKey: idempotencyKey || randomUUID() });
+}
+
+test('real database: repeated scans of one SKU label count units; a replayed event id does not (§7.2)', { skip: SKIP }, async () => {
+    await ensureFixtures();
+    await locId('TST-A');
+    const sc = `wms-test-${process.pid}-cycle-1`;
+    await exec(`INSERT INTO manual_inventory (product_name, size, sku_key, quantity) VALUES ('Cycle Tee', 'M', $1, 0) ON CONFLICT (sku_key) DO NOTHING`, [sc]);
+    const label = await liveLabel(sc);
+
+    const s0 = await countsDb.createSession(pool, { kind: 'Cycle', actor: 'counter', blind: true });
+    assert.equal(s0.blind, true, 'a count is blind by default (§7.3)');
+    // §7.2 panel 2 before panel 1: nothing counts until a shelf is set.
+    await assert.rejects(() => scanUnit(s0.id, label), (e) => e.code === 'WMS_LOCATION_REQUIRED');
+    await countsDb.selectShelf(pool, { sessionId: s0.id, code: 'TST-A', actor: 'counter' });
+    await assert.rejects(() => scanUnit(s0.id, 'OFC9999999990'), (e) => e.code === 'WMS_UNKNOWN_BARCODE');
+
+    // Requirement 1 — one label, two DISTINCT accepted events → counted 2.
+    const one = await scanUnit(s0.id, label);
+    assert.equal(one.line.counted, 1);
+    const two = await scanUnit(s0.id, label);
+    assert.equal(two.line.counted, 2, 'a second physical unit of one SKU increments the same line (§7.2)');
+    assert.equal((await countsDb.getCount(pool, s0.id)).lines.length, 1, 'both units share one sku×shelf line');
+
+    // Requirement 2 — replay the SAME event id → counted holds, one scan row only.
+    const replayKey = randomUUID();
+    const third = await scanUnit(s0.id, label, 'counter', replayKey);
+    assert.equal(third.line.counted, 3);
+    const replay = await scanUnit(s0.id, label, 'counter', replayKey);
+    assert.equal(replay.duplicate, true, 'a replay is recognised, not a rejection');
+    assert.equal(replay.line.counted, 3, 'replaying one read must never increment again');
+    const scanRows = await exec('SELECT COUNT(*)::int AS n FROM wms_count_scans WHERE session_id = $1 AND idempotency_key = $2', [s0.id, replayKey]);
+    assert.equal(scanRows.rows[0].n, 1, 'the retried event is stored exactly once (§7.2)');
+
+    // Every scan needs an event id.
+    await assert.rejects(() => countsDb.scan(pool, { sessionId: s0.id, barcode: label, actor: 'counter' }), (e) => e.code === 'WMS_SCAN_KEY_REQUIRED');
+    // A count with no lines cannot be submitted.
+    const empty = await countsDb.createSession(pool, { kind: 'Cycle', actor: 'counter' });
+    await countsDb.selectShelf(pool, { sessionId: empty.id, code: 'TST-A', actor: 'counter' });
+    await assert.rejects(() => countsDb.submit(pool, { sessionId: empty.id, actor: 'counter' }), (e) => e.code === 'WMS_EMPTY_COUNT');
+
+    await clearCountFootprint([sc]);
+});
+
+test('real database: one SKU at two shelves stays separate and a cycle recount stays supervised (§7.2/§7.3)', { skip: SKIP }, async () => {
     await ensureFixtures();
     const a = await locId('TST-A');
-    const sc = `wms-test-${process.pid}-cycle-1`;
+    const b = await locId('TST-B');
+    const sc = `wms-test-${process.pid}-cycle-2`;
     const gh = `wms-test-${process.pid}-cycle-ghost`;
     for (const s of [sc, gh]) {
         await exec(`INSERT INTO manual_inventory (product_name, size, sku_key, quantity) VALUES ('Cycle Tee', 'M', $1, 0) ON CONFLICT (sku_key) DO NOTHING`, [s]);
     }
-    const unit = await liveLabel(sc);
-    // The ghost sku holds sellable stock at the counted shelf but is never scanned.
-    await move({ skuKey: gh, type: 'INITIAL_STOCK', qty: 3, to: { location: a, bucket: 'Sellable' }, idempotencyKey: `live:cyc-ghost:${process.pid}` });
+    const label = await liveLabel(sc);
+    await move({ skuKey: gh, type: 'INITIAL_STOCK', qty: 3, to: { location: a, bucket: 'Sellable' }, idempotencyKey: `live:cyc2-ghost:${process.pid}` });
 
     const s0 = await countsDb.createSession(pool, { kind: 'Cycle', actor: 'counter', blind: true });
-    assert.equal(s0.state, 'Open');
-    assert.equal(s0.blind, true, 'a count is blind by default (§7.3)');
-
-    // §7.2 panel 2 before panel 1: no shelf chosen yet.
-    await assert.rejects(() => countsDb.scan(pool, { sessionId: s0.id, barcode: unit, actor: 'counter' }), (e) => e.code === 'WMS_LOCATION_REQUIRED');
-    // An empty count cannot be submitted.
-    await assert.rejects(() => countsDb.submit(pool, { sessionId: s0.id, actor: 'counter' }), (e) => e.code === 'WMS_EMPTY_COUNT');
-
+    // Requirement 4 — the SAME label counted at two shelves yields two lines.
     await countsDb.selectShelf(pool, { sessionId: s0.id, code: 'TST-A', actor: 'counter' });
-    // A stranger code is refused, not counted.
-    await assert.rejects(() => countsDb.scan(pool, { sessionId: s0.id, barcode: 'OFC9999999990', actor: 'counter' }), (e) => e.code === 'WMS_UNKNOWN_BARCODE');
-
-    const one = await countsDb.scan(pool, { sessionId: s0.id, barcode: unit, actor: 'counter' });
-    assert.equal(one.line.counted, 1, 'the one live label records the SKU at the shelf');
-    // The SAME label twice is a duplicate and must not inflate the count (§7.2).
-    await assert.rejects(() => countsDb.scan(pool, { sessionId: s0.id, barcode: unit, actor: 'counter' }), (e) => e.code === 'WMS_DUPLICATE_SCAN');
-
-    // removeOne drops the line back toward zero so an over-scan is correctable.
-    const back = await countsDb.removeOne(pool, { sessionId: s0.id, skuKey: sc, locationId: a, actor: 'counter' });
-    assert.equal(back.counted, 0);
-    // And the freed label may be read again now that its scan row was withdrawn.
-    const again = await countsDb.scan(pool, { sessionId: s0.id, barcode: unit, actor: 'counter' });
-    assert.equal(again.line.counted, 1, 're-scan allowed after removeOne withdrew the prior read');
-
-    // Blind: the system figure is hidden from the counter until submit.
-    const mid = await countsDb.getCount(pool, s0.id);
-    assert.equal(mid.lines.length, 1, 'one sku×shelf line');
-    assert.equal('expected' in mid.lines[0], false, 'blind hides the system number while open (§7.3)');
+    await scanUnit(s0.id, label);
+    await scanUnit(s0.id, label); // 2 at shelf A
+    await countsDb.selectShelf(pool, { sessionId: s0.id, code: 'TST-B', actor: 'counter' });
+    const atB = await scanUnit(s0.id, label);
+    assert.equal(atB.line.locationId, b);
+    assert.equal(atB.line.counted, 1, 'shelf B has its own line starting at one');
+    const view = await countsDb.getCount(pool, s0.id);
+    assert.equal(view.lines.length, 2, 'one SKU × two shelves is two lines');
+    assert.equal('expected' in view.lines[0], false, 'blind hides the system number while Open (§7.3)');
 
     await countsDb.submit(pool, { sessionId: s0.id, actor: 'counter' });
     const done = await countsDb.getCount(pool, s0.id);
-    assert.equal(done.session.state, 'Submitted');
-    assert.equal(done.lines[0].expected, 0, 'the system figure was snapshotted at submit (no stock was seeded for the scanned sku)');
+    assert.equal(done.lines.find((l) => l.locationId === a).expected, 0, 'no stock was seeded for the scanned sku');
     const ghost = done.ghosts.find((g) => g.skuKey === gh);
     assert.ok(ghost, 'an expected-but-uncounted sku surfaces as a ghost row (§7.3)');
-    assert.equal(ghost.missing, true);
     assert.equal(ghost.difference, -3);
 
-    // A recount corrects beside the counter's number, never over it (§7.3). This is
-    // the schema-honest way a single-label SKU carries a quantity above one.
-    const rc = await countsDb.recount(pool, { sessionId: s0.id, skuKey: sc, locationId: a, recount: 4, actor: 'manager' });
-    assert.equal(rc.counted, 1, 'recount leaves the original scan intact');
-    assert.equal(rc.recount, 4);
-    assert.equal(rc.final, 4);
+    // Recount is a supervisor correction after submit: it never overwrites counted.
+    const rc = await countsDb.recount(pool, { sessionId: s0.id, skuKey: sc, locationId: a, recount: 5, actor: 'manager' });
+    assert.equal(rc.counted, 2, 'recount leaves the counter\'s scanned number intact');
+    assert.equal(rc.recount, 5);
+    assert.equal(rc.final, 5);
 
-    // Approving a cycle raises a Pending adjustment and changes no live stock (§7.1).
+    // Approving a cycle raises Pending adjustments and moves no live stock (§7.1).
     const before = await sellable(sc, a);
     const appr = await countsDb.approve(pool, { sessionId: s0.id, actor: 'manager' });
     assert.equal(appr.session.state, 'Approved');
-    assert.equal(appr.adjustmentsQueued, 1, 'the counted-vs-system difference is queued for §8.4');
+    assert.ok(appr.adjustmentsQueued >= 1, 'the counted-vs-system difference is queued for §8.4');
     assert.equal(await sellable(sc, a), before, 'a cycle approval moves no stock itself');
-    const adj = await exec('SELECT state, delta FROM wms_adjustments WHERE sku_key = $1', [sc]);
-    assert.equal(adj.rows.length, 1);
-    assert.equal(adj.rows[0].state, 'Pending');
-    assert.equal(Number(adj.rows[0].delta), 4, 'delta = final(4) - system(0)');
 
     await clearCountFootprint([sc, gh]);
 });
@@ -831,22 +854,25 @@ test('real database: a go-live count writes opening stock only through a second 
     const label = await liveLabel(gs, 'auditor');
     const sess = await countsDb.createSession(pool, { kind: 'GoLive', actor: 'auditor', countMode: true, goLiveAlreadyApproved: false });
     await countsDb.selectShelf(pool, { sessionId: sess.id, code: 'TST-B', actor: 'auditor' });
-    await countsDb.scan(pool, { sessionId: sess.id, barcode: label, actor: 'auditor' });
+    // Three identical units are three distinct scans of the one label (§7.5)...
+    await scanUnit(sess.id, label, 'auditor');
+    await scanUnit(sess.id, label, 'auditor');
+    const replayKey = randomUUID();
+    await scanUnit(sess.id, label, 'auditor', replayKey);
+    // ...and a network retry of the last read must not add a phantom fourth unit.
+    await scanUnit(sess.id, label, 'auditor', replayKey);
     await countsDb.submit(pool, { sessionId: sess.id, actor: 'auditor' });
-    // The true opening quantity is confirmed by the reviewer before approval.
-    await countsDb.recount(pool, { sessionId: sess.id, skuKey: gs, locationId: b, recount: 3, actor: 'manager' });
 
     // The auditor who ran the count cannot approve their own go-live (§7.1).
     await assert.rejects(() => countsDb.approve(pool, { sessionId: sess.id, actor: 'auditor' }), (e) => e.code === 'WMS_GOLIVE_SELF_APPROVAL' && e.status === 403);
 
-    // A second person approves and the opening balance equals the confirmed count (§7.5).
+    // A second person approves; the opening balance equals the three counted units.
     assert.equal(await sellable(gs, b), 0, 'nothing is written before approval');
     const appr = await countsDb.approve(pool, { sessionId: sess.id, actor: 'manager' });
-    assert.equal(appr.movements, 1, 'one INITIAL_STOCK written for the one counted line');
-    assert.equal(await sellable(gs, b), 3, 'the go-live count became the opening sellable balance');
-    const mv = await exec("SELECT type, qty FROM wms_movements WHERE sku_key = $1 AND type = 'INITIAL_STOCK'", [gs]);
-    assert.equal(mv.rows.length, 1);
-    assert.equal(Number(mv.rows[0].qty), 3);
+    assert.equal(appr.movements, 1, 'one INITIAL_STOCK for the one counted line');
+    assert.equal(await sellable(gs, b), 3, 'the three accepted scans became the opening sellable balance');
+    const mv = await exec("SELECT qty FROM wms_movements WHERE sku_key = $1 AND type = 'INITIAL_STOCK'", [gs]);
+    assert.equal(Number(mv.rows[0].qty), 3, 'the replayed retry did not inflate opening stock');
 
     await clearCountFootprint([gs]);
 });

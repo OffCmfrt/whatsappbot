@@ -18,10 +18,14 @@
  * Persistence speaks sku_key (the Phase 1 amendment); the in-memory pure modules
  * speak skuId. That conversion happens through ./identity, never inside the rules.
  *
- * The duplicate guard is enforced twice on purpose: a readable pre-check inside
- * the transaction AND the UNIQUE (session_id, barcode_value) index, so two tabs
- * racing the same label cannot both post it (§7.2 "the reference increments
- * blindly, the server does not").
+ * Scans are SKU-level: identical units share one label, so re-reading the same
+ * barcode is legitimately another unit and must increment. Only a repeated
+ * *event* (a network retry of one physical read) must not. Every accepted scan
+ * carries a caller-supplied idempotency_key (a UUID minted once per read and
+ * reused on replay). The session row is locked FOR UPDATE for the whole scan, so
+ * the pre-check on idempotency_key is authoritative and the UNIQUE
+ * (session_id, idempotency_key) index is a backstop — two tabs replaying one read
+ * cannot double-count it (§7.2).
  *
  * Approval is the only method that touches live stock, and it does so through the
  * governed ledger — never a bulk UPDATE. GoLive writes INITIAL_STOCK (§7.5);
@@ -149,13 +153,20 @@ async function selectShelf(dbPool, { sessionId, code, actor = 'system' } = {}) {
 }
 
 /**
- * §7.2 panel 2: scan a unit. The barcode is resolved to a sku_key, a line is
- * created or incremented for (sku_key × curLoc), and the read is logged. A second
- * read of the same label is refused with WMS_DUPLICATE_SCAN — counted is NOT
- * summed, matching the reference behaviour the plan calls out.
+ * §7.2 panel 2: scan a unit. The barcode is resolved to a sku_key and a line is
+ * created or incremented for (sku_key × curLoc). Barcodes are SKU-level labels,
+ * so the same label read again (with a fresh event id) is another unit and raises
+ * counted. A replay of the SAME idempotency_key is stored once: the scan row and
+ * the increment both exist from the first accept, so the line is returned
+ * unchanged instead of summing again. Scan insert and count increment share this
+ * one transaction.
  */
-async function scan(dbPool, { sessionId, barcode, actor = 'system' } = {}) {
+async function scan(dbPool, { sessionId, barcode, actor = 'system', idempotencyKey } = {}) {
     const value = normalizeBarcode(barcode);
+    const key = typeof idempotencyKey === 'string' ? idempotencyKey.trim().slice(0, 160) : '';
+    if (!key) {
+        throw createWmsError('WMS_SCAN_KEY_REQUIRED', 'Every scan needs a unique event id (for retry safety).', 422);
+    }
     // Resolve identity before opening the write transaction so a bad label costs
     // no row lock. resolveBarcode throws WMS_UNKNOWN_BARCODE / WMS_RETIRED_BARCODE.
     const resolved = await barcodesDb.resolveBarcode(dbPool, value);
@@ -171,26 +182,27 @@ async function scan(dbPool, { sessionId, barcode, actor = 'system' } = {}) {
         }
         const locationId = Number(session.current_location_id);
 
-        const dup = await client.query(
-            'SELECT 1 FROM wms_count_scans WHERE session_id = $1 AND barcode_value = $2',
-            [sessionId, resolved.value]
+        // The session is locked FOR UPDATE, so this pre-check is authoritative:
+        // a replay of an event id already recorded returns the existing line
+        // without summing (retry safety), never a duplicate error.
+        const prior = await client.query(
+            'SELECT sku_key, location_id FROM wms_count_scans WHERE session_id = $1 AND idempotency_key = $2',
+            [sessionId, key]
         );
-        if (dup.rows && dup.rows.length) {
-            throw createWmsError('WMS_DUPLICATE_SCAN', 'This unit has already been scanned.', 409);
+        if (prior.rows && prior.rows.length) {
+            const line = await client.query(
+                'SELECT * FROM wms_count_lines WHERE session_id = $1 AND sku_key = $2 AND location_id = $3',
+                [sessionId, prior.rows[0].sku_key, Number(prior.rows[0].location_id)]
+            );
+            return { skuKey: prior.rows[0].sku_key, barcode: value, locationId: Number(prior.rows[0].location_id), line: toLine(line.rows[0]), duplicate: true };
         }
 
-        try {
-            await client.query(
-                `INSERT INTO wms_count_scans (session_id, barcode_value, sku_key, location_id, actor)
-                 VALUES ($1, $2, $3, $4, $5)`,
-                [sessionId, resolved.value, skuKey, locationId, String(actor).slice(0, 120)]
-            );
-        } catch (err) {
-            if (isUniqueViolation(err)) {
-                throw createWmsError('WMS_DUPLICATE_SCAN', 'This unit has already been scanned.', 409);
-            }
-            throw err;
-        }
+        // A new event: log the read, then create/increment the line — one txn.
+        await client.query(
+            `INSERT INTO wms_count_scans (session_id, barcode_value, sku_key, location_id, actor, idempotency_key)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [sessionId, resolved.value, skuKey, locationId, String(actor).slice(0, 120), key]
+        );
 
         const line = await client.query(
             `INSERT INTO wms_count_lines (session_id, sku_key, location_id, counted)
@@ -200,7 +212,7 @@ async function scan(dbPool, { sessionId, barcode, actor = 'system' } = {}) {
              RETURNING *`,
             [sessionId, skuKey, locationId]
         );
-        await writeAudit(client, { actor, action: 'wms.count.scan', entityKey: session.no, detail: { skuKey, barcode: resolved.value, locationId } });
+        await writeAudit(client, { actor, action: 'wms.count.scan', entityKey: session.no, detail: { skuKey, barcode: resolved.value, locationId, idempotencyKey: key } });
         return { skuKey, barcode: resolved.value, locationId, line: toLine(line.rows[0]) };
     });
 }

@@ -564,7 +564,7 @@ function createRouter(overrides = {}) {
 
     router.post('/counts/:id/scan', wmsCan('count.run'), asyncRoute(async (req, res) => {
         const result = await deps.countsDb.scan(deps.pool, {
-            sessionId: Number(req.params.id), barcode: bodyOf(req).barcode, actor: req.wms.username
+            sessionId: Number(req.params.id), barcode: bodyOf(req).barcode, actor: req.wms.username, idempotencyKey: bodyOf(req).idempotencyKey
         });
         res.json({ success: true, ...result });
     }));

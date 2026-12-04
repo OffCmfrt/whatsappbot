@@ -42,6 +42,27 @@
         { route: ROUTES.ORDER, re: /^(?:#?\d{5,}|(?:INF|RPL|EXC)-[A-Z0-9]+)$/ }
     ];
 
+    // A unique id per accepted scan event (§6.5 offline retry safety). The same
+    // id travels unchanged through the offline queue and its replays so the
+    // server stores one physical read exactly once; a different read of the same
+    // barcode gets a different id and legitimately counts another unit.
+    function uuid() {
+        if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+            return crypto.randomUUID();
+        }
+        var hex = [];
+        for (var i = 0; i < 16; i += 1) {
+            var b = (typeof crypto !== 'undefined' && crypto.getRandomValues)
+                ? (crypto.getRandomValues(new Uint8Array(1))[0] & 0xff)
+                : Math.floor(Math.random() * 256);
+            if (i === 6) b = (b & 0x0f) | 0x40; // version 4
+            if (i === 8) b = (b & 0x3f) | 0x80; // variant
+            hex.push((b < 16 ? '0' : '') + b.toString(16));
+        }
+        var s = hex.join('');
+        return s.slice(0, 8) + '-' + s.slice(8, 12) + '-' + s.slice(12, 16) + '-' + s.slice(16, 20) + '-' + s.slice(20);
+    }
+
     function routeCode(code) {
         var value = String(code || '').trim().toUpperCase();
         for (var i = 0; i < SHAPES.length; i += 1) {
@@ -124,7 +145,7 @@
             lastScanned = code;
             lastScannedAt = at;
 
-            var meta = { code: code, route: route, idempotencyKey: 'scan:' + code, at: at };
+            var meta = { code: code, route: route, idempotencyKey: uuid(), at: at };
             ack('Read', code, route);
             enqueue(meta);
         }

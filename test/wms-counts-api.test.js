@@ -11,7 +11,7 @@
  *     recording a read changes no live stock;
  *   • approval IS gated by the ledger flag (503 while off) AND by count.approve;
  *   • a viewer/receiver cannot approve, a receiver cannot be silently escalated;
- *   • WMS error codes (duplicate scan, empty count) pass through untouched.
+ *   • WMS error codes (scan key required, empty count) pass through untouched.
  */
 
 const test = require('node:test');
@@ -169,12 +169,14 @@ test('a cycle approval leaves count mode alone', async () => {
 
 // ── the error contract ─────────────────────────────────────────────────────
 
-test('a duplicate scan surfaces as 409 with its WMS code', async () => {
+test('a scan forwards its event id and surfaces a service error with its WMS code', async () => {
+    let forwarded = null;
     const res = await call({
-        counts: { scan: async () => { throw Object.assign(new Error('already scanned'), { code: 'WMS_DUPLICATE_SCAN', status: 409 }); } }
-    }, 'POST', '/counts/7/scan', { barcode: 'OFC0000001234' });
-    assert.equal(res.status, 409);
-    assert.equal(res.json.code, 'WMS_DUPLICATE_SCAN');
+        counts: { scan: async (poolArg, arg) => { forwarded = arg; throw Object.assign(new Error('missing scan id'), { code: 'WMS_SCAN_KEY_REQUIRED', status: 422 }); } }
+    }, 'POST', '/counts/7/scan', { barcode: 'OFC0000001234', idempotencyKey: 'evt-123' });
+    assert.equal(res.status, 422);
+    assert.equal(res.json.code, 'WMS_SCAN_KEY_REQUIRED', 'the error contract passes through untouched');
+    assert.equal(forwarded.idempotencyKey, 'evt-123', 'the route hands the event id to the service (§7.2 retry safety)');
 });
 
 test('an empty count on submit answers 422 with its code', async () => {
