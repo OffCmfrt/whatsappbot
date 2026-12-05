@@ -110,6 +110,36 @@ async function countOpen(dbPool) {
 }
 
 /**
+ * A refused four-eyes approval must leave a trace. The resolution itself runs in
+ * a transaction that rolls back on refusal, so an audit row written there would
+ * vanish with it — this writes on its own connection AFTER the rollback. It
+ * records who was asked, why they were turned away and what they tried to
+ * approve. It NEVER records the secret (§19: PINs are never logged).
+ */
+const DENIAL_CODES = new Set([
+    'WMS_BAD_CREDENTIALS', 'WMS_SUPERVISOR_UNKNOWN', 'WMS_FORBIDDEN',
+    'WMS_SELF_APPROVAL_FORBIDDEN', 'WMS_IDENTITY_REQUIRED',
+    'WMS_SUPERVISOR_REQUIRED', 'WMS_STEP_UP_UNAVAILABLE'
+]);
+
+async function recordDenial(dbPool, { exceptionId, supervisor, resolution, code, actor }) {
+    // resolveException also runs against a caller's open client, which cannot
+    // hand out a second connection; in that case the refusal is still returned.
+    if (!dbPool || typeof dbPool.connect !== 'function') return;
+    const client = await dbPool.connect();
+    try {
+        await ledgerDb.writeAudit(client, {
+            actor: String(supervisor || actor || 'unknown').slice(0, 120),
+            action: 'wms.exception.resolve_denied',
+            entity: 'exception', entityKey: String(exceptionId == null ? '' : exceptionId),
+            detail: JSON.stringify({ reason: code, resolution: resolution || null, attemptedBy: actor || null })
+        });
+    } catch (_err) {
+        // A failure to record a refusal must never mask the refusal itself.
+    } finally { client.release(); }
+}
+
+/**
  * Resolve an exception. The requester (session raiser) and the approver must be
  * different people, the approver must hold pack.supervise and pass step-up, and
  * ApproveWithoutVideo is reserved for the camera/upload types.
@@ -185,7 +215,13 @@ async function resolveException(dbPool, {
 
         const done = (await client.query('SELECT * FROM wms_exceptions WHERE id = $1', [Number(exc.id)])).rows[0];
         return { replayed: false, exception: shape(done) };
-    }).catch((err) => {
+    }).catch(async (err) => {
+        // §19 audit covers approvals — including the ones that were refused. A
+        // brute-force attempt against a supervisor secret has to be visible even
+        // though the resolution rolled back.
+        if (err && DENIAL_CODES.has(err.code)) {
+            await recordDenial(dbPool, { exceptionId, supervisor: supervisorUsername, resolution, code: err.code, actor });
+        }
         if (err && err.code && String(err.code).startsWith('WMS_')) throw err;
         throw toWmsError(err, 'Could not resolve exception');
     });

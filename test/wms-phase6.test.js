@@ -183,6 +183,8 @@ async function legacyQty(skuKey) {
     return Number(res.rows[0].quantity);
 }
 const wmsError = (code) => (err) => err && err.code === code;
+// audit-db already parses wms_audit.detail; tolerate the raw string too.
+const detailOf = (row) => (typeof row.detail === 'string' ? JSON.parse(row.detail) : (row.detail || {}));
 
 /** Receive N units to a shelf, reserve the order, open a session. Returns context. */
 async function startPackContext({ units = 2, split = false, actor = 'p6packer', stationCode = 'ST-1' } = {}) {
@@ -356,6 +358,15 @@ test('exceptions: four-eyes — self-approval refused, wrong secret refused, a d
         exceptionId: exc.exception.id, resolution: 'Resume', supervisorUsername: 'p6sup', supervisorSecret: 'wrong-secret', verifySupervisor, actor: 'p6sup'
     }), wmsError('WMS_BAD_CREDENTIALS'));
 
+    // §19: a refused approval still leaves a trace (the resolution rolled back,
+    // so this is written on its own connection) — and never the secret itself.
+    const denied = await auditDb.listAudit(pool, { entity: 'exception', action: 'wms.exception.resolve_denied', limit: 100 });
+    const mine = denied.rows.filter((r) => r.entityKey === String(exc.exception.id));
+    assert.ok(mine.some((r) => detailOf(r).reason === 'WMS_BAD_CREDENTIALS'), 'the failed step-up attempt is audited');
+    assert.ok(mine.some((r) => detailOf(r).reason === 'WMS_SELF_APPROVAL_FORBIDDEN' || detailOf(r).reason === 'WMS_FORBIDDEN'), 'the four-eyes breach is audited too');
+    assert.ok(!JSON.stringify(mine).includes('wrong-secret'), 'the attempted secret never reaches the audit log');
+    assert.ok(!JSON.stringify(mine).includes('sup-secret'), 'no valid secret can be leaked by a denial row either');
+
     // Correct supervisor + correct secret resumes.
     const resolved = await exceptionsDb.resolveException(pool, {
         exceptionId: exc.exception.id, resolution: 'Resume', supervisorUsername: 'p6sup', supervisorSecret: 'sup-secret', verifySupervisor, actor: 'p6sup'
@@ -442,6 +453,100 @@ test('video: mock backend is loud (real:false), part contiguity enforced, retent
     await videosDb.setLegalHold(pool, { orderRef: ctx.orderRef, hold: false, actor: 'p6sup' });
     const released = await videosDb.purgeEligible(pool);
     assert.ok(released.eligible.some((x) => x.orderRef === ctx.orderRef), 'once the hold clears, expiry is reported');
+});
+
+// ── §22 the hourly retention purge job actually destroys expired footage ────
+// The plan asks for two things that look contradictory: §10.3 "there is
+// deliberately no delete endpoint" and §22 "Video purge | hourly | delete expired
+// parts unless legal_hold". The resolution is that only the SCHEDULE deletes.
+// This proves the schedule exists, obeys the clock, always loses to a legal hold
+// (even one set mid-run), never tombstones a partial delete, is idempotent, and
+// signs a real R2 DELETE rather than pretending.
+test('video purge: hourly job deletes expired parts, respects hold and delivery, retries on failure', { skip: SKIP }, async () => {
+    const ctx = await startPackContext({ units: 1 });
+    await videosDb.startVideo(pool, { orderRef: ctx.orderRef, sessionId: ctx.sessionId, actor: ctx.actor });
+    await videosDb.uploadPart(pool, { orderRef: ctx.orderRef, partNo: 1, sha256: 'a'.repeat(64), sizeBytes: 100, offsetMs: 0, actor: ctx.actor });
+    await videosDb.completeVideo(pool, { orderRef: ctx.orderRef, actor: ctx.actor });
+
+    const HOUR = 3600e3;
+    // Delivered 100 h ago with the shipped 72 h window → due 28 h from now.
+    const deliveredAt = new Date(Date.now() - 100 * HOUR);
+    await videosDb.markDelivered(pool, { orderRef: ctx.orderRef, deliveredAt, actor: ctx.actor });
+    const dueAt = new Date(deliveredAt.getTime() + (Number((await settings.loadSettings(pool)).retention_hours) || 72) * HOUR);
+
+    // 1. Before the clock runs out, nothing is touched.
+    const early = await videosDb.purgeExpired(pool, { now: new Date(dueAt.getTime() - HOUR) });
+    assert.ok(!early.orders.includes(ctx.orderRef), 'footage inside its retention window is never purged');
+    const stillThere = await videosDb.getVideo(pool, { orderRef: ctx.orderRef });
+    assert.equal(stillThere.parts.length, 1, 'its part row is untouched');
+
+    // 2. Legal hold outranks the clock, even though the row is now expired.
+    await exec("UPDATE wms_videos SET retain_until = NOW() - INTERVAL '1 hour' WHERE order_ref = $1", [ctx.orderRef]);
+    await videosDb.setLegalHold(pool, { orderRef: ctx.orderRef, hold: true, actor: 'p6sup', reason: 'dispute open' });
+    const heldRun = await videosDb.purgeExpired(pool, { now: new Date() });
+    assert.ok(!heldRun.orders.includes(ctx.orderRef), '§10.3: a hold stops the purge whatever the clock says');
+    const heldRow = (await exec('SELECT purged_at FROM wms_videos WHERE order_ref = $1', [ctx.orderRef])).rows[0];
+    assert.equal(heldRow.purged_at, null, 'held footage keeps its evidence');
+
+    // 3. Hold cleared → the job destroys the objects and tombstones the row.
+    await videosDb.setLegalHold(pool, { orderRef: ctx.orderRef, hold: false, actor: 'p6sup' });
+    const purged = await videosDb.purgeExpired(pool, { now: new Date() });
+    assert.ok(purged.orders.includes(ctx.orderRef), 'expired, unheld footage is purged');
+    assert.equal(purged.failed, 0, 'the mock purge performs no network call, so it cannot fail');
+    const after = (await exec('SELECT purged_at, legal_hold, manifest_sha256 FROM wms_videos WHERE order_ref = $1', [ctx.orderRef])).rows[0];
+    assert.ok(after.purged_at, 'the row is tombstoned rather than erased');
+    assert.ok(after.manifest_sha256, 'the manifest survives so the trail proves what was destroyed');
+    const partsLeft = (await exec('SELECT COUNT(*)::int AS n FROM wms_video_parts WHERE video_id = (SELECT id FROM wms_videos WHERE order_ref = $1)', [ctx.orderRef])).rows[0].n;
+    assert.equal(partsLeft, 0, 'the part rows go with the objects');
+    const purgeLog = await auditDb.listAudit(pool, { entity: 'video', action: 'wms.video.purge', limit: 50 });
+    const mine = purgeLog.rows.find((r) => r.entityKey === ctx.orderRef);
+    assert.ok(mine, 'the purge is audited');
+    assert.equal(detailOf(mine).real, false, 'a mock purge is recorded as not a real deletion');
+
+    // 4. Purged footage cannot be handed out as a playable URL any more.
+    await assert.rejects(() => videosDb.presignView(pool, { orderRef: ctx.orderRef, actor: 'p6sup' }),
+        wmsError('WMS_VIDEO_PURGED'));
+
+    // 5. Idempotent: a second run has nothing left to do.
+    const again = await videosDb.purgeExpired(pool, { now: new Date() });
+    assert.ok(!again.orders.includes(ctx.orderRef), 'the job never re-purges a tombstoned video');
+
+    // 6. The real R2 path: signed DELETE, 404 counts as done, a refused delete
+    //    leaves the rows for the next hour. Dummy credentials, injected fetch —
+    //    no network and no secret is involved.
+    const r2env = { WMS_R2_ACCOUNT_ID: 'acct123', WMS_R2_BUCKET: 'pack-video', WMS_R2_ACCESS_KEY_ID: 'AKIDTEST', WMS_R2_SECRET_ACCESS_KEY: 'secret-not-real' };
+    const saved = {};
+    Object.keys(r2env).forEach((k) => { saved[k] = process.env[k]; process.env[k] = r2env[k]; });
+    try {
+        const ctx2 = await startPackContext({ units: 1 });
+        await videosDb.startVideo(pool, { orderRef: ctx2.orderRef, sessionId: ctx2.sessionId, actor: ctx2.actor });
+        await videosDb.uploadPart(pool, { orderRef: ctx2.orderRef, partNo: 1, sha256: 'b'.repeat(64), sizeBytes: 100, actor: ctx2.actor });
+        await videosDb.completeVideo(pool, { orderRef: ctx2.orderRef, actor: ctx2.actor });
+        await exec("UPDATE wms_videos SET storage_backend = 'r2', retain_until = NOW() - INTERVAL '1 hour' WHERE order_ref = $1", [ctx2.orderRef]);
+
+        const seen = [];
+        const refused = await videosDb.purgeExpired(pool, { now: new Date(), fetchImpl: (url) => { seen.push(url); return Promise.resolve({ ok: false, status: 500 }); } });
+        assert.equal(refused.failed, 1, 'a storage refusal is a failed purge, not a silent success');
+        assert.ok(!refused.orders.includes(ctx2.orderRef));
+        const retryRow = (await exec('SELECT purged_at FROM wms_videos WHERE order_ref = $1', [ctx2.orderRef])).rows[0];
+        assert.equal(retryRow.purged_at, null, 'a partial purge is never tombstoned — the rows stay for the retry');
+        assert.ok(/X-Amz-Signature=/.test(seen[0]) && /pack-video\/pack\//.test(seen[0]), 'the delete really is a signed R2 request');
+
+        seen.length = 0;
+        const gone = await videosDb.purgeExpired(pool, {
+            now: new Date(),
+            // 404 = already gone upstream, which is exactly the state we want.
+            fetchImpl: (url, init) => { seen.push({ url, method: init && init.method }); return Promise.resolve({ ok: false, status: 404 }); }
+        });
+        assert.ok(gone.orders.includes(ctx2.orderRef), 'a 404 counts as deleted, so the job is idempotent upstream too');
+        assert.ok(seen.length >= 2, 'the part AND the assembled object are both deleted');
+        assert.ok(seen.every((s) => s.method === 'DELETE'), 'the job only ever issues DELETEs');
+        assert.ok(seen.some((s) => /video\.webm/.test(s.url)), 'the assembled video object is destroyed, not just the parts');
+        const realLog = await auditDb.listAudit(pool, { entity: 'video', action: 'wms.video.purge', limit: 50 });
+        assert.equal(detailOf(realLog.rows.find((r) => r.entityKey === ctx2.orderRef)).real, true, 'a real delete is recorded as real');
+    } finally {
+        Object.keys(r2env).forEach((k) => { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; });
+    }
 });
 
 // ── §17 users and roles over hub_operators (no second login) ────────────────
