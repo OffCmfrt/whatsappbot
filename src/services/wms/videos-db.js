@@ -11,8 +11,11 @@
  *
  * Retention is per video: retain_until = delivered_at + retentionHours (§18
  * default 72). RTO footage is held until restock (a later delivered_at reset).
- * legal_hold overrides the purge. There is intentionally NO delete function —
- * only the clock and the hold move retention, and a purge job alone expires rows.
+ * legal_hold overrides the purge. There is no delete ENDPOINT (§10.3) — no
+ * operator, however senior, can destroy evidence. The §22 hourly purge job is the
+ * only thing that removes footage, and it acts on the clock and the hold alone.
+ * purgeExpired() below is that job's body; it is reached from
+ * src/services/wms/videoRetentionCron.js and from no route.
  *
  * Every view and download is written to the canonical append-only wms_audit.
  */
@@ -39,6 +42,7 @@ function shapeVideo(row, extra = {}) {
         totalParts: Number(row.total_parts), uploadedParts: Number(row.uploaded_parts), manifestSha256: row.manifest_sha256,
         failureReason: row.failure_reason, recordedAt: row.recorded_at, completedAt: row.completed_at,
         deliveredAt: row.delivered_at, retainUntil: row.retain_until, legalHold: row.legal_hold === true,
+        purgedAt: row.purged_at || null,
         legalHoldBy: row.legal_hold_by, createdAt: row.created_at, ...extra
     };
 }
@@ -196,6 +200,11 @@ async function presignView(dbPool, { orderRef, kind = 'view', actor = 'system', 
     try {
         const video = (await client.query('SELECT * FROM wms_videos WHERE order_ref = $1', [ref])).rows[0];
         if (!video) throw createWmsError('WMS_VIDEO_NOT_STARTED', 'No video for that order.', 404);
+        // Purged footage is gone; handing out a URL to a deleted object would be a
+        // dead link dressed up as evidence (§10.3).
+        if (video.purged_at) {
+            throw createWmsError('WMS_VIDEO_PURGED', 'This footage passed its retention window and was purged by the schedule.', 410);
+        }
         if (video.status !== 'Completed' && video.status !== 'ExceptionApproved') {
             throw createWmsError('WMS_VIDEO_NOT_READY', `A ${video.status} video is not playable.`, 409);
         }
@@ -256,18 +265,88 @@ async function getVideo(dbPool, { orderRef }) {
 }
 
 /**
- * The retention purge job (report + eligible list; deletion is left to a
- * scheduled operator, there is no delete API). Never returns legal-held footage.
+ * The retention purge job (report + eligible list). Deletion itself lives in
+ * purgeExpired() below, which only the §22 schedule calls.
  */
 async function purgeEligible(dbPool, { now = new Date() } = {}) {
     const client = await dbPool.connect();
     try {
         const res = await client.query(
             `SELECT order_ref, retain_until FROM wms_videos
-              WHERE legal_hold = FALSE AND retain_until IS NOT NULL AND retain_until < $1
+              WHERE legal_hold = FALSE AND purged_at IS NULL
+                AND retain_until IS NOT NULL AND retain_until < $1
               ORDER BY retain_until`, [now]);
         return { eligible: (res.rows || []).map((r) => ({ orderRef: r.order_ref, retainUntil: r.retain_until })) };
     } finally { client.release(); }
+}
+
+/**
+ * The §22 hourly purge: destroy every object for footage whose retention clock
+ * has run out, then tombstone the row so the audit trail still shows a video
+ * existed. Nothing else can delete evidence — there is no route to this.
+ *
+ * Three guards, all re-checked inside the transaction so a hold set while the
+ * job was running still wins:
+ *   • legal_hold = TRUE              → never purged, whatever the clock says;
+ *   • retain_until IS NULL           → never delivered (or an RTO awaiting
+ *     restock), so the clock never started: never purged;
+ *   • purged_at IS NOT NULL          → already done; the job is idempotent.
+ *
+ * A video whose object deletion fails keeps its rows untouched and is retried on
+ * the next hourly run — a partial purge is never tombstoned as complete.
+ */
+async function purgeExpired(dbPool, { now = new Date(), limit = 50, fetchImpl = null, actor = 'scheduler' } = {}) {
+    const cap = Math.min(Math.max(Number(limit) || 50, 1), 200);
+    const listClient = await dbPool.connect();
+    let due = [];
+    try {
+        const res = await listClient.query(
+            `SELECT id, order_ref FROM wms_videos
+              WHERE legal_hold = FALSE AND purged_at IS NULL
+                AND retain_until IS NOT NULL AND retain_until < $1
+              ORDER BY retain_until LIMIT $2`, [now, cap]);
+        due = res.rows || [];
+    } finally { listClient.release(); }
+
+    const out = { scanned: due.length, purged: 0, skipped: 0, failed: 0, objects: 0, orders: [] };
+    for (const v of due) {
+        try {
+            const result = await withTransaction(dbPool, async (client) => {
+                const row = (await client.query(
+                    'SELECT legal_hold, purged_at, storage_backend, object_key_prefix FROM wms_videos WHERE id = $1 FOR UPDATE',
+                    [Number(v.id)])).rows[0];
+                if (!row || row.legal_hold === true || row.purged_at) return { skipped: true };
+                const parts = (await client.query(
+                    'SELECT object_key FROM wms_video_parts WHERE video_id = $1 AND object_key IS NOT NULL ORDER BY part_no',
+                    [Number(v.id)])).rows;
+                const keys = parts.map((p) => p.object_key);
+                // The assembled object lives at the prefix (§10.2), not just the parts.
+                if (row.object_key_prefix) keys.push(`${row.object_key_prefix}/video.webm`);
+                let real = 0;
+                for (const key of keys) {
+                    const del = await storage.deleteObject({ key, backend: row.storage_backend, fetchImpl });
+                    if (del.real) real += 1;
+                }
+                await client.query('DELETE FROM wms_video_parts WHERE video_id = $1', [Number(v.id)]);
+                await client.query(
+                    "UPDATE wms_videos SET purged_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1",
+                    [Number(v.id)]);
+                await ledgerDb.writeAudit(client, {
+                    actor: actorOf(actor), action: 'wms.video.purge', entity: 'video', entityKey: row.order_ref || v.order_ref,
+                    detail: JSON.stringify({ objects: keys.length, backend: row.storage_backend, real: row.storage_backend === 'r2' })
+                });
+                return { skipped: false, objects: keys.length, real };
+            });
+            if (result && result.skipped) { out.skipped += 1; continue; }
+            out.purged += 1;
+            out.objects += (result && result.objects) || 0;
+            out.orders.push(v.order_ref);
+        } catch (_err) {
+            // Rows stay as they were, so the next run retries this video.
+            out.failed += 1;
+        }
+    }
+    return out;
 }
 
 module.exports = {
@@ -281,5 +360,6 @@ module.exports = {
     presignView,
     listVideos,
     getVideo,
-    purgeEligible
+    purgeEligible,
+    purgeExpired
 };

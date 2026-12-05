@@ -1866,11 +1866,17 @@
                     { key: 'backend', label: 'Backend', render: function (r) { return r.backend === 'r2' ? 'Cloudflare R2' : (r.backend + (r.real ? '' : ' · MOCK')); } },
                     { key: 'parts', label: 'Parts', align: 'right', render: function (r) { return fmtQty(r.uploadedParts) + ' / ' + fmtQty(r.totalParts); } },
                     { key: 'markers', label: 'Scan markers', align: 'right', render: function (r) { return fmtQty(r.markers); } },
-                    { key: 'retainUntil', label: 'Retain until', render: function (r) { return r.retainUntil ? fmtDate(r.retainUntil) : 'not delivered'; } },
+                    { key: 'retainUntil', label: 'Retain until', render: function (r) {
+                        // §22: the hourly purge stamps purged_at; the row stays so the
+                        // trail still proves the footage existed and when it went.
+                        if (r.purgedAt) return 'purged ' + fmtDate(r.purgedAt);
+                        return r.retainUntil ? fmtDate(r.retainUntil) : 'not delivered';
+                    } },
                     { key: 'legalHold', label: 'Hold', render: function (r) { return r.legalHold ? 'LEGAL HOLD' : '—'; } },
                     { key: 'a', label: '', render: function (r) {
                         var wrap = h('span');
-                        if (r.status === 'Completed' || r.status === 'ExceptionApproved') {
+                        // Purged footage has no object behind it, so there is nothing to play.
+                        if ((r.status === 'Completed' || r.status === 'ExceptionApproved') && !r.purgedAt) {
                             wrap.appendChild(btn('Watch', function () { openMedia(r, 'view'); }));
                             wrap.appendChild(btn('Download', function () { openMedia(r, 'download'); }));
                         }

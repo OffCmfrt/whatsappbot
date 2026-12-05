@@ -248,6 +248,34 @@ function presignDownload({ orderRef, videoId, expiresSec = 300 } = {}) {
 }
 
 /**
+ * Destroy one object. This is the ONLY destructive call in the adapter, and it
+ * exists for the hourly retention purge job (§22) alone — no route reaches it,
+ * because §10.3 forbids a delete endpoint: only the clock and the hold move
+ * retention. A 404 counts as deleted so a re-run is idempotent; any other
+ * failure throws so the job leaves the rows in place and retries next hour.
+ *
+ * 'mock' performs NO network call and answers `real: false` — a mock purge is
+ * bookkeeping only and can never be reported as footage really destroyed.
+ */
+async function deleteObject({ key, backend = currentBackend(), fetchImpl = null } = {}) {
+    if (!key) throw createWmsError('WMS_VIDEO_KEY_MISSING', 'Cannot delete an object without a key.', 422);
+    if (backend !== 'r2') return { backend: 'mock', real: false, deleted: 'mock', key, status: null };
+    const cfg = assertR2Configured();
+    const { amzDate, dateStamp } = stamps();
+    // Signed for exactly this key and this method, and short-lived like the rest.
+    const url = sigv4Presign({ cfg, method: 'DELETE', key, expiresSec: 300, amzDate, dateStamp });
+    const doFetch = fetchImpl || globalThis.fetch;
+    if (typeof doFetch !== 'function') {
+        throw createWmsError('WMS_VIDEO_PURGE_UNAVAILABLE', 'No fetch available to delete expired footage.', 503);
+    }
+    const res = await doFetch(url, { method: 'DELETE' });
+    if (!res || (!res.ok && res.status !== 404)) {
+        throw createWmsError('WMS_VIDEO_PURGE_FAILED', `Storage refused to delete expired footage (${res && res.status}).`, 502);
+    }
+    return { backend: 'r2', real: true, deleted: true, key, status: res.status };
+}
+
+/**
  * Connection status for the Integrations screen (§14, §19). Reports the TRUTH:
  * which backend is selected, and whether R2 is actually configured. It never
  * fabricates a healthy connection.
@@ -282,6 +310,7 @@ module.exports = {
     acceptPart,
     completeUpload,
     presignDownload,
+    deleteObject,
     sigv4Presign,
     stamps,
     status

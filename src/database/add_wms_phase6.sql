@@ -196,6 +196,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_wms_video_order ON wms_videos(order_ref);
 
 -- @@WMS_STEP@@
 -- ------------------------------------------------------------
+-- 5b. Retention purge tombstone (§22 "Video purge | hourly"). Additive and
+--     idempotent. A purged video KEEPS its row (order, manifest hash, dates) so
+--     the audit trail can still prove footage existed and when it was destroyed;
+--     only the objects and wms_video_parts rows go. purged_at is stamped by the
+--     schedule alone — no endpoint writes it, which is how §10.3's "no delete
+--     endpoint" and §22's "delete expired parts" coexist.
+-- ------------------------------------------------------------
+ALTER TABLE wms_videos ADD COLUMN IF NOT EXISTS purged_at TIMESTAMP;
+CREATE INDEX IF NOT EXISTS idx_wms_video_purge ON wms_videos(retain_until)
+    WHERE legal_hold = FALSE AND purged_at IS NULL;
+
+-- @@WMS_STEP@@
+-- ------------------------------------------------------------
 -- 6. Video parts (§10.2). One row per 10 s part: its SHA-256 (computed in the
 --    browser), the R2 part ETag returned on the direct PUT, and the running
 --    offset_ms marker origin. UNIQUE (video_id, part_no) makes a re-upload of a

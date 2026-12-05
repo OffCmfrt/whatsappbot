@@ -28,6 +28,15 @@ function withEnv(vars, fn) {
     finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
 }
 
+// Same, but held open across awaits — a sync wrapper would restore the
+// environment at the first `await` and the test would run unconfigured.
+async function withEnvAsync(vars, fn) {
+    const saved = {};
+    for (const [k, v] of Object.entries(vars)) { saved[k] = process.env[k]; if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    try { return await fn(); }
+    finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+}
+
 // ── backend selection ────────────────────────────────────────────────────────
 test('storage backend defaults to the loud mock', () => {
     withEnv({ WMS_VIDEO_STORAGE: undefined }, () => {
@@ -140,4 +149,75 @@ test('every Phase 6 screen is backed by real routes on the WMS router', () => {
     ]) {
         assert.ok(routes.includes(frag), `missing route: ${frag}`);
     }
+});
+
+// ── §22 retention purge: a SCHEDULE deletes, an endpoint never does ─────────
+test('the mock deleteObject makes no network call and never claims a real deletion', async () => {
+    let called = 0;
+    const r = await storage.deleteObject({ key: 'pack/O1/1/part-00001', backend: 'mock', fetchImpl: () => { called += 1; return Promise.resolve({ ok: true, status: 200 }); } });
+    assert.equal(called, 0, 'mock footage was never uploaded, so there is nothing to destroy');
+    assert.equal(r.real, false);
+    assert.equal(r.deleted, 'mock', 'the result says mock in the value, not just in a flag');
+});
+
+test('the r2 deleteObject signs one short-lived DELETE and treats 404 as done', async () => {
+    await withEnvAsync({ WMS_VIDEO_STORAGE: 'r2', WMS_R2_ACCOUNT_ID: 'acct', WMS_R2_BUCKET: 'bkt', WMS_R2_ACCESS_KEY_ID: 'AK', WMS_R2_SECRET_ACCESS_KEY: 'SK' }, async () => {
+        const seen = [];
+        const ok = await storage.deleteObject({ key: 'pack/O1/1/video.webm', backend: 'r2', fetchImpl: (url, init) => { seen.push({ url, init }); return Promise.resolve({ ok: true, status: 204 }); } });
+        assert.equal(ok.real, true, 'a real delete is reported as real');
+        assert.equal(ok.deleted, true);
+        assert.equal(seen[0].init.method, 'DELETE');
+        assert.match(seen[0].url, /acct\.r2\.cloudflarestorage\.com\/bkt\/pack\/O1\/1\/video\.webm/);
+        assert.match(seen[0].url, /X-Amz-Signature=[0-9a-f]{64}/);
+        assert.match(seen[0].url, /X-Amz-Expires=300/, 'the destroy URL is short-lived like every other signature');
+
+        const missing = await storage.deleteObject({ key: 'pack/O1/1/part-00002', backend: 'r2', fetchImpl: () => Promise.resolve({ ok: false, status: 404 }) });
+        assert.equal(missing.deleted, true, '404 upstream already means the retention goal is met (idempotent)');
+
+        await assert.rejects(() => storage.deleteObject({ key: 'pack/O1/1/part-00003', backend: 'r2', fetchImpl: () => Promise.resolve({ ok: false, status: 500 }) }),
+            (e) => e.code === 'WMS_VIDEO_PURGE_FAILED' && e.status === 502, 'a refused delete must surface so the rows are kept for the retry');
+    });
+});
+
+test('deleteObject without credentials fails safe instead of deleting nothing quietly', async () => {
+    await withEnvAsync({ WMS_VIDEO_STORAGE: 'r2', WMS_R2_ACCOUNT_ID: undefined, WMS_R2_BUCKET: undefined, WMS_R2_ACCESS_KEY_ID: undefined, WMS_R2_SECRET_ACCESS_KEY: undefined }, async () => {
+        await assert.rejects(() => storage.deleteObject({ key: 'pack/O1/1/part-00001', backend: 'r2' }),
+            (e) => e.code === 'WMS_VIDEO_STORAGE_UNCONFIGURED');
+        await assert.rejects(() => storage.deleteObject({ backend: 'mock' }), (e) => e.code === 'WMS_VIDEO_KEY_MISSING');
+    });
+});
+
+test('the purge schedule is hourly, importable without a database, and wired into the server', () => {
+    const cron = require('../src/services/wms/videoRetentionCron');
+    assert.equal(cron.SCHEDULE, '0 * * * *', 'plan §22: Video purge | hourly');
+    assert.equal(typeof cron.init, 'function');
+    assert.equal(typeof cron.runOnce, 'function');
+    // The pool is taken inside runOnce, so importing the job cannot open one.
+    const cronSrc = require('fs').readFileSync(require.resolve('../src/services/wms/videoRetentionCron'), 'utf8');
+    assert.ok(!/^const db = require/m.test(cronSrc), 'no database pool at import time');
+    assert.match(cronSrc, /async function runOnce[\s\S]{0,400}require\('\.\.\/\.\.\/database\/db'\)/, 'the pool is resolved lazily, per run');
+    const serverSrc = require('fs').readFileSync(require('path').join(__dirname, '..', 'server.js'), 'utf8');
+    assert.match(serverSrc, /wmsVideoRetentionCron\.init\(\)/, 'the job is started with the other crons');
+});
+
+test('runOnce delegates to purgeExpired as the scheduler, capped at one batch', async () => {
+    const videosDb = require('../src/services/wms/videos-db');
+    const cron = require('../src/services/wms/videoRetentionCron');
+    const original = videosDb.purgeExpired;
+    const calls = [];
+    videosDb.purgeExpired = async (pool, opts) => { calls.push({ pool, opts }); return { scanned: 0, purged: 0, skipped: 0, failed: 0, objects: 0, orders: [] }; };
+    try {
+        const fakePool = { __fake: true };
+        await cron.runOnce({ pool: fakePool, now: new Date('2026-12-05T10:00:00.000Z') });
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].pool, fakePool, 'the job runs on the WMS pool, never a second one');
+        assert.equal(calls[0].opts.actor, 'scheduler', 'the audit actor names the job, not a person');
+        assert.equal(calls[0].opts.limit, cron.BATCH);
+        assert.ok(calls[0].opts.now instanceof Date);
+    } finally { videosDb.purgeExpired = original; }
+});
+
+test('no route can purge footage (§10.3), only the schedule can', () => {
+    const routes = wmsRoutes.describeRoutes(wmsRoutes).join('\n');
+    assert.ok(!/purge|delete/i.test(routes), 'the WMS router exposes no delete/purge endpoint');
 });

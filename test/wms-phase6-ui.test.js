@@ -682,6 +682,32 @@ test('watching footage writes an audit-first view record and a mock never render
     assert.deepEqual(h.lastBody('/videos/legal-hold'), { orderRef: '#3001', hold: true, reason: 'customer dispute' }, 'a hold is recorded with its reason (§10.4)');
 });
 
+test('purged footage says it was purged and offers no player (§22 job, §10.3 no delete endpoint)', async () => {
+    const h = boot({
+        caps: ['video.view'], routes: {
+            '/videos?': {
+                rows: [
+                    { id: 1, orderRef: '#3001', status: 'Completed', backend: 'r2', real: true, uploadedParts: 0, totalParts: 4, markers: 3, retainUntil: new Date(Date.now() - 86400e3).toISOString(), legalHold: false, purgedAt: new Date().toISOString() },
+                    { id: 2, orderRef: '#3003', status: 'Completed', backend: 'r2', real: true, uploadedParts: 4, totalParts: 4, markers: 1, retainUntil: new Date(Date.now() + 86400e3).toISOString(), legalHold: true, purgedAt: null }
+                ], nextCursor: null
+            }
+        }
+    });
+    h.shell.renderRoute('videos');
+    await flush();
+    const main = h.dom.getElementById('wmsMain');
+    const rows = walk(main, (c, o) => { if (c.tagName === 'tr') o.push(c); });
+    const purgedRow = rows.filter((r) => textOf(r).includes('#3001'))[0];
+    const heldRow = rows.filter((r) => textOf(r).includes('#3003'))[0];
+    assert.ok(purgedRow && heldRow, 'both rows rendered');
+    assert.match(textOf(purgedRow), /purged/, 'the list states the footage is gone rather than showing a dead link');
+    assert.equal(buttons(purgedRow).filter((b) => b.textContent === 'Watch').length, 0, 'a purged video has nothing to play');
+    assert.equal(buttons(purgedRow).filter((b) => b.textContent === 'Download').length, 0, 'nor to download');
+    assert.equal(buttons(heldRow).filter((b) => b.textContent === 'Watch').length, 1, 'held footage inside its window is still playable');
+    assert.match(textOf(heldRow), /LEGAL HOLD/, 'and says why it is being kept');
+    assert.equal(h.apiPaths().filter((p) => /purge|delete/i.test(p)).length, 0, 'the screen can never ask the server to destroy footage (§10.3)');
+});
+
 // ── 7. users and roles: one identity, no second login (§17) ────────────────
 
 test('Users manages the existing Hub roster and cannot become a second login system', async () => {

@@ -361,6 +361,9 @@ const abandonedCartCron = require('./src/services/abandonedCartCron');
 const reengagementCron = require('./src/services/reengagementCron');
 const shipmentSyncCron = require('./src/services/shipmentSyncCron');
 const supportMediaRetentionCron = require('./src/services/supportMediaRetentionCron');
+// WMS §22: hourly retention purge of expired packing footage (the only thing that
+// can destroy evidence — §10.3 deliberately ships no delete endpoint).
+const wmsVideoRetentionCron = require('./src/services/wms/videoRetentionCron');
 // Cancelled Shopify orders → Zoho invoice voids. Shopify never subscribed
 // orders/cancelled to /webhooks/zoho/orders/cancelled, so the webhook handler
 // on its own voids nothing; this sweep is the feed that actually works.
@@ -848,6 +851,8 @@ async function startServer() {
         // Deletes support images from the dedicated Cloudinary account 45
         // days after a ticket is finally closed. No-ops if creds are absent.
         supportMediaRetentionCron.init();
+        // WMS video retention: hourly, expired-only, legal hold always wins.
+        wmsVideoRetentionCron.init();
         // Gated on the variable zohoService actually reads (ZOHO_ORGANIZATION_ID).
         // Not ZOHO_ORG_ID — that one is set nowhere, which is why the duplicate
         // sweeper above has never fired in production.
