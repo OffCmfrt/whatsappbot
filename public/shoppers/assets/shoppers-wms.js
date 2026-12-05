@@ -54,9 +54,10 @@
 
     // ── the navigation contract (§14): 7 groups, 24 routes, in plan order ───
     // gate: a dotted permission, 'any' (every signed-in operator), or the plan's
-    // alias 'catalog.view'. implemented: a Phase 4 screen exists and is tested.
-    // Screens that belong to later phases are registered here (so deep links and
-    // the route table stay complete) but flagged implemented:false.
+    // alias 'catalog.view'. implemented: a screen exists AND is tested. Phase 6
+    // completed the last six (station, exceptions, videos, performance, users,
+    // integrations), so all 24 routes are now live; the flag still guards the
+    // rule that a registered route never renders fabricated data (§14/G).
     var ROUTES = [
         { id: 'dashboard', label: 'Dashboard', group: 'Overview', gate: 'reports.view', implemented: true },
         { id: 'products', label: 'Products and SKUs', group: 'Catalogue', gate: 'catalog.view', implemented: true },
@@ -69,19 +70,19 @@
         { id: 'adjustments', label: 'Adjustments', group: 'Warehouse', gate: 'adjustment.request', implemented: true },
         { id: 'orders', label: 'Orders', group: 'Orders and packing', gate: 'any', implemented: true },
         { id: 'exchanges', label: 'Exchanges', group: 'Orders and packing', gate: 'any', implemented: true },
-        { id: 'station', label: 'Packing station', group: 'Orders and packing', gate: 'pack.orders', implemented: false },
-        { id: 'exceptions', label: 'Exceptions', group: 'Orders and packing', gate: 'pack.supervise', implemented: false },
-        { id: 'videos', label: 'Packing videos', group: 'Orders and packing', gate: 'video.view', implemented: false },
+        { id: 'station', label: 'Packing station', group: 'Orders and packing', gate: 'pack.orders', implemented: true },
+        { id: 'exceptions', label: 'Exceptions', group: 'Orders and packing', gate: 'pack.supervise', implemented: true },
+        { id: 'videos', label: 'Packing videos', group: 'Orders and packing', gate: 'video.view', implemented: true },
         { id: 'forecast', label: 'Forecast and reorder', group: 'Planning', gate: 'forecast.edit', implemented: true },
         { id: 'purchase-orders', label: 'Purchase orders', group: 'Planning', gate: 'po.edit', implemented: true },
         { id: 'manufacturers', label: 'Manufacturers', group: 'Planning', gate: 'po.edit', implemented: true },
         { id: 'demand-events', label: 'Demand events', group: 'Planning', gate: 'forecast.edit', implemented: true },
         { id: 'reports', label: 'Reports', group: 'Insight', gate: 'reports.view', implemented: true },
-        { id: 'performance', label: 'Packer performance', group: 'Insight', gate: 'reports.view', implemented: false },
+        { id: 'performance', label: 'Packer performance', group: 'Insight', gate: 'reports.view', implemented: true },
         { id: 'audit', label: 'Audit log', group: 'Insight', gate: 'audit.view', implemented: true },
-        { id: 'users', label: 'Users and roles', group: 'Admin', gate: 'users.manage', implemented: false },
+        { id: 'users', label: 'Users and roles', group: 'Admin', gate: 'users.manage', implemented: true },
         { id: 'config', label: 'Settings', group: 'Admin', gate: 'config.edit', implemented: true },
-        { id: 'integrations', label: 'Integrations', group: 'Admin', gate: 'config.edit', implemented: false }
+        { id: 'integrations', label: 'Integrations', group: 'Admin', gate: 'config.edit', implemented: true }
     ];
 
     // Group display order is fixed by the plan; never sorted alphabetically.
@@ -1438,6 +1439,608 @@
             });
         }
 
+        // ════════════════════════════════════════════════════════════════
+        // PHASE 6 — packing station, exceptions, videos, performance,
+        // users and integrations (§9, §10, §13, §14, §17).
+        //
+        // Every screen here renders ONLY fields the API actually returns, routes
+        // every write through the shared api() (bearer + Idempotency-Key + one
+        // retry), and shows a control only when the role holds the verb. The
+        // completion gates are the SERVER's job: this screen can warn about an
+        // unacknowledged scan early, but it never claims a pack succeeded — a
+        // ledger 503 or a gate 409 is surfaced verbatim (§H, production flags
+        // stay OFF). No screen here invents a second login, a second scanner
+        // protocol or a fake integration handshake.
+        // ════════════════════════════════════════════════════════════════
+        var EXC_TYPES_UI = [
+            'Product missing from shelf', 'Barcode damaged', 'Product has no barcode',
+            'Wrong SKU from manufacturer', 'Shopify order mismatch', 'Order changed during packing',
+            'Camera failure', 'Video upload failure', 'Scanner failure', 'Duplicate order',
+            'Inventory shortage', 'Product damaged', 'Wrong size discovered', 'Quantity discrepancy'
+        ];
+        var NO_VIDEO_EXC_UI = ['Camera failure', 'Video upload failure'];
+        var RESOLUTIONS_UI = [
+            { value: 'Resume', label: 'Resume packing' },
+            { value: 'Abort', label: 'Abort — units back to their exact shelves' },
+            { value: 'ApproveWithoutVideo', label: 'Approve without video (camera/upload only)' }
+        ];
+        var SCAN_UI = {
+            Correct: { cls: 'ok', text: 'COUNTED' },
+            WrongSku: { cls: 'bad', text: 'WRONG PRODUCT SCANNED — put it back. It does not count toward this order.' },
+            Excess: { cls: 'bad', text: 'QUANTITY EXCEEDED — this extra unit was rejected. Put it back.' },
+            UnknownBarcode: { cls: 'bad', text: 'UNKNOWN BARCODE — not an active Offcomfrt barcode. Set the unit aside. Do not pack it.' },
+            Debounced: { cls: 'muted', text: 'Duplicate read ignored (within 800 ms).' }
+        };
+
+        /**
+         * §10.1 browser-controlled recorder. Video bytes go browser → storage
+         * using the short-lived presigned URL the API hands back; ONLY the part
+         * number, SHA-256 and the returned ETag ever reach the server. If the
+         * browser cannot record (no camera, denied permission, unsupported
+         * MediaRecorder, no crypto.subtle) this returns null and the screen says
+         * so plainly — the operator then raises the Camera-failure exception
+         * rather than packing with silently missing evidence.
+         */
+        function createVideoRecorder(o) {
+            var nav = o.navigator || ((typeof navigator !== 'undefined') ? navigator : null);
+            if (!o.MediaRecorder || !nav || !nav.mediaDevices || !nav.mediaDevices.getUserMedia) return null;
+            var chunkIndex = 0;
+            var recording = false;
+            return {
+                supported: true,
+                start: function (opts) {
+                    return nav.mediaDevices.getUserMedia({ video: true, audio: false }).then(function (stream) {
+                        if (o.preview && o.preview.srcObject !== undefined) o.preview.srcObject = stream;
+                        else if (o.preview && o.preview.src && o.URL && o.URL.createObjectURL) o.preview.src = o.URL.createObjectURL(stream);
+                        // 10 s parts keep a lost tab to at most one part of replay (§10.1).
+                        var rec = new o.MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8', videoBitsPerSecond: Number(o.bitRateKbps) ? Number(o.bitRateKbps) * 1000 : 1200000 });
+                        chunkIndex = 0; recording = true;
+                        rec.ondataavailable = function (ev) {
+                            if (!ev || !ev.data || !ev.data.size) return;
+                            var no = chunkIndex + 1; chunkIndex = no;
+                            // offset_ms is the scan-marker clock: seconds of video this
+                            // part starts at, so a scan's offset_ms resolves to a frame.
+                            Promise.resolve(o.onPart(no, ev.data, (no - 1) * (opts.partDurationMs || 10000))).catch(function () { recording = false; });
+                        };
+                        rec.start(opts.partDurationMs || 10000);
+                        return { stream: stream, rec: rec };
+                    });
+                },
+                stop: function (handle) {
+                    if (!handle || !handle.rec) return Promise.resolve({ parts: chunkIndex });
+                    return new Promise(function (resolve) {
+                        var done = function () { try { handle.stream && handle.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (_) {} resolve({ parts: chunkIndex }); };
+                        handle.rec.onstop = done; handle.rec.onerror = done;
+                        try { handle.rec.stop(); } catch (_) { done(); }
+                    });
+                },
+                isRecording: function () { return recording; }
+            };
+        }
+
+        function sha256Of(BlobCtor, cryptoCtor, buf) {
+            if (!cryptoCtor || !cryptoCtor.subtle || !cryptoCtor.subtle.digest) return Promise.resolve(null);
+            return cryptoCtor.subtle.digest('SHA-256', buf).then(function (d) {
+                return Array.prototype.map.call(new Uint8Array(d), function (b) { return (b < 16 ? '0' : '') + b.toString(16); }).join('');
+            }).catch(function () { return null; });
+        }
+
+        function mountStation(container) {
+            var canPack = can(state.caps, 'pack.orders');
+            var canEditStations = can(state.caps, 'locations.edit');
+            var Scanner = env.WmsScanner || (typeof window !== 'undefined' && window.WmsScanner);
+            var card = h('div', { class: 'ict-card' });
+            var bar = h('div', { class: 'wms-toolbar' });
+            var fStation = h('select', { class: 'ict-input', 'aria-label': 'Station' });
+            var fOrder = h('input', { class: 'ict-input', type: 'text', placeholder: 'Order number (or scan an AWB)', 'aria-label': 'Order' });
+            var startBtn = btn('Start packing', function () { doStart(); });
+            bar.appendChild(fStation); bar.appendChild(fOrder);
+            if (canPack) bar.appendChild(startBtn);
+            if (canEditStations) bar.appendChild(btn('Register station', function () { registerStation(); }));
+            var status = h('div', { class: 'wms-note' });
+            var body = h('div');
+            card.appendChild(bar); card.appendChild(status); card.appendChild(body);
+            container.appendChild(card);
+
+            var ctx = { session: null, lines: [], unacked: 0, video: null, pending: null, recorder: null, recHandle: null, warnScan: null, warnHost: null };
+
+            function loadStations() {
+                return api('/stations').then(function (d) {
+                    var items = d.items || [];
+                    fStation.textContent = '';
+                    if (!items.length) fStation.appendChild(h('option', { value: '', text: 'No stations registered' }));
+                    items.forEach(function (s) { fStation.appendChild(h('option', { value: s.code, text: s.code + (s.name ? (' · ' + s.name) : '') })); });
+                    state._stations = items;
+                    return items;
+                }, function () { return []; });
+            }
+            function registerStation() {
+                formModal({ title: 'Register packing station', fields: [
+                    { key: 'code', label: 'Station code', required: true, placeholder: 'ST-1' },
+                    { key: 'name', label: 'Name' },
+                    { key: 'packingLocationCode', label: 'Packing location', value: 'PACK-1', hint: 'Must be a location of type Packing' }
+                ], submit: function (v) {
+                    return api('/stations', { method: 'POST', body: { code: v.code, name: v.name || null, packingLocationCode: v.packingLocationCode || 'PACK-1' } })
+                        .then(function () { toast('Station ' + v.code + ' registered.'); loadStations(); if (fStation.value) { fStation.value = v.code; heartbeat(); } });
+                } });
+            }
+            function doStart() {
+                var ref = (fOrder.value || '').trim();
+                if (!ref) { toast('Enter the order number to pack.', 'bad'); return; }
+                startBtn.disabled = true;
+                api('/packing/start', { method: 'POST', body: { orderRef: ref, stationCode: fStation.value || null } }).then(function (d) {
+                    startBtn.disabled = false;
+                    ctx.session = d.session;
+                    ctx.lines = d.lines || [];
+                    status.textContent = d.replayed
+                        ? ('Resumed the live session for ' + d.session.orderRef + ' — the scans already taken still count.')
+                        : ('Packing ' + d.session.orderRef + ' at ' + (d.session.packingLocation || ''));
+                    fOrder.value = '';
+                    paint();
+                }, function (err) {
+                    startBtn.disabled = false;
+                    toast((err && err.message) || 'Could not start packing.', 'bad');
+                });
+            }
+
+            // ── scanner (§6.5 / §9.5): the shared capture module does the physical
+            // read detection, prefix routing, paste suppression and the client-side
+            // 800 ms debounce; the server re-checks every read independently.
+            var scanInput = h('input', { class: 'ict-input', type: 'text', placeholder: 'Scan the unit label…', 'aria-label': 'Scan' });
+            var banner = h('div', { class: 'wms-scanack' });
+            function postScan(code, meta) {
+                return api('/packing/scan', { method: 'POST', body: { sessionId: ctx.session.id, barcodeValue: code, offsetMs: videoOffsetMs() }, idempotencyKey: meta && meta.idempotencyKey })
+                    .then(function (d) { showScan(d.scan); refreshLines(); return d; });
+            }
+            function showScan(scan) {
+                var ui = SCAN_UI[(scan && scan.result) || ''] || { cls: 'muted', text: scan && scan.result };
+                banner.setAttribute('class', 'wms-scanack ' + (ui.cls === 'ok' ? 'is-ok' : (ui.cls === 'bad' ? 'is-bad' : 'is-muted')));
+                banner.textContent = ((scan && scan.barcodeValue) || '') + ' — ' + (ui.text || '');
+                // §9.4 gate 4 input: a warning read must be acknowledged before it
+                // can stop blocking completion, so the overlay is explicit here. The
+                // pending warning is remembered, because refreshLines() repaints the
+                // body and an unacknowledged read must not silently lose its overlay.
+                if (ui.cls === 'bad') { ctx.warnScan = scan; paintWarningOverlay(scan); }
+            }
+            function paintWarningOverlay(scan) {
+                // Held by direct reference rather than a DOM query, so the overlay
+                // works the same whether the host is a real document or a test one.
+                var host = ctx.warnHost;
+                if (!host) return;
+                host.textContent = '';
+                host.appendChild(h('div', { class: 'wms-warnbox is-bad', 'data-warn': '1' }, [
+                    h('p', { text: banner.textContent }),
+                    btn('Acknowledge', function () {
+                        api('/packing/ack', { method: 'POST', body: { sessionId: ctx.session.id } }).then(function (d) {
+                            ctx.unacked = Number(d.remaining) || 0;
+                            if (ctx.unacked === 0) ctx.warnScan = null;
+                            host.textContent = '';
+                            refreshLines();
+                        }, function (err) { toast((err && err.message) || 'Could not acknowledge.', 'bad'); });
+                    })
+                ]));
+            }
+            var capture = null;
+            if (Scanner && Scanner.createScannerCapture) {
+                capture = Scanner.createScannerCapture({
+                    submit: function (code, meta) {
+                        if (!ctx.session) return Promise.reject(new Error('Start a packing session first.'));
+                        return postScan(code, meta);
+                    },
+                    onAck: function (ev) {
+                        if (ev.status === 'Debounced') { banner.textContent = 'Duplicate read ignored (within 800 ms).'; banner.setAttribute('class', 'wms-scanack is-muted'); }
+                        if (ev.status === 'Ignored') { banner.textContent = ev.code + ' — not an Offcomfrt code shape.'; banner.setAttribute('class', 'wms-scanack is-bad'); }
+                    }
+                });
+                capture.attach(scanInput, doc);
+            }
+
+            function videoOffsetMs() {
+                // §10.2 marker: where the live recording is right now, so the part
+                // a scan lands in can be found from the scan's offset_ms.
+                return state._videoClock ? (Date.now() - state._videoClock) : null;
+            }
+
+            // ── video evidence (§10) ───────────────────────────────────────────
+            function videoBlock() {
+                var wrap = h('div', { class: 'wms-videostrip' });
+                var st = (ctx.session && ctx.session.videoStatus) || 'NotStarted';
+                wrap.appendChild(h('span', { class: 'wms-muted', text: 'Video: ' + st }));
+                if (!canPack) return wrap;
+                if (st === 'NotStarted' || st === 'Failed') {
+                    wrap.appendChild(btn('Start recording', function () { startRecording(); }));
+                    wrap.appendChild(btn('Reporting a camera problem', function () { raiseException(); }));
+                }
+                if (st === 'Recording' || st === 'Uploading') {
+                    wrap.appendChild(btn('Finish video', function () { finishRecording(); }));
+                    wrap.appendChild(btn('Upload failed', function () { failRecording(); }));
+                }
+                return wrap;
+            }
+            function startRecording() {
+                var partDurationMs = 10000;
+                var preview = h('video', { class: 'wms-preview', playsinline: 'playsinline', muted: 'muted' });
+                var rec = createVideoRecorder({ MediaRecorder: env.MediaRecorder || (typeof MediaRecorder !== 'undefined' ? MediaRecorder : null), navigator: env.navigator || (typeof navigator !== 'undefined' ? navigator : null), preview: preview, URL: env.URL || (typeof URL !== 'undefined' ? URL : null), bitRateKbps: null, partDurationMs: partDurationMs,
+                    onPart: function (partNo, blob, offsetMs) { return uploadPart(partNo, blob, offsetMs); } });
+                if (!rec) {
+                    // Honest degradation: no camera here means no evidence, which the
+                    // server gate will refuse to pack around unless a supervisor
+                    // approves it. Never pretend a recording exists.
+                    toast('This browser cannot access the camera. Raise the “Camera failure” exception instead of packing without evidence.', 'bad');
+                    return;
+                }
+                api('/videos/start', { method: 'POST', body: { orderRef: ctx.session.orderRef, sessionId: ctx.session.id, partDurationMs: partDurationMs, codec: 'video/webm;codecs=vp8' } }).then(function (d) {
+                    ctx.video = d.video;
+                    // Adopt the state the server just wrote, so the strip switches to
+                    // Finish/Upload-failed immediately instead of waiting a heartbeat
+                    // and offering 'Start recording' a second time (§9.3, §10.1).
+                    if (d.video && d.video.status) ctx.session.videoStatus = d.video.status;
+                    status.textContent = 'Video backend: ' + (d.video.backend || '') + (d.video.real ? '' : ' (MOCK — not a real upload)');
+                    state._videoClock = Date.now();
+                    return rec.start({ partDurationMs: partDurationMs }).then(function (handle) { ctx.recorder = rec; ctx.recHandle = handle; paint(); });
+                }, function (err) { toast((err && err.message) || 'Could not start the video.', 'bad'); });
+            }
+            function uploadPart(partNo, blob, offsetMs) {
+                if (!ctx.video) return Promise.resolve();
+                return api('/videos/part/presign', { method: 'POST', body: { orderRef: ctx.video.orderRef, partNo: partNo } }).then(function (signed) {
+                    var Ctor = env.crypto || (typeof crypto !== 'undefined' ? crypto : null);
+                    return (blob.arrayBuffer ? blob.arrayBuffer() : Promise.resolve(null)).then(function (buf) {
+                        return sha256Of(env.Blob || (typeof Blob !== 'undefined' ? Blob : null), Ctor, buf);
+                    }).then(function (sha) {
+                        var put = env.fetch || (typeof fetch === 'function' ? fetch : null);
+                        // Bytes go straight to storage; this process never proxies them.
+                        var p = (signed.real === false || !put || !signed.url) ? Promise.resolve({ skipped: true }) : put(signed.url, { method: 'PUT', body: blob });
+                        return p.then(function () {
+                            return api('/videos/part', { method: 'POST', body: { orderRef: ctx.video.orderRef, partNo: partNo, sha256: sha, etag: null, sizeBytes: blob && blob.size, offsetMs: offsetMs } });
+                        });
+                    });
+                }, function (err) {
+                    toast((err && err.message) || 'Could not presign that video part.', 'bad');
+                    return failRecording();
+                });
+            }
+            function finishRecording() {
+                var done = (ctx.recorder && ctx.recorder.stop) ? ctx.recorder.stop(ctx.recHandle) : Promise.resolve({ parts: 0 });
+                return done.then(function (r) {
+                    return api('/videos/complete', { method: 'POST', body: { orderRef: ctx.session.orderRef } }).then(function (d) {
+                        ctx.video = d.video;
+                        if (d.video && d.video.status) ctx.session.videoStatus = d.video.status;
+                        toast('Video sealed with ' + (d.video.totalParts || r.parts || 0) + ' part(s)' + (d.verified === 'mock' ? ' (MOCK backend — not a real object)' : '') + '.');
+                        ctx.recorder = null; ctx.recHandle = null; state._videoClock = null;
+                        heartbeat();
+                    });
+                }, function (err) { toast((err && err.message) || 'Could not finish the video.', 'bad'); });
+            }
+            function failRecording() {
+                if (!ctx.session) return Promise.resolve();
+                return api('/videos/fail', { method: 'POST', body: { orderRef: ctx.session.orderRef, reason: 'Recorder or upload failed at the station' } }).then(function (d) { ctx.video = d.video; if (d.video && d.video.status) ctx.session.videoStatus = d.video.status; paint(); }, function () {});
+            }
+
+            // ── live session view ──────────────────────────────────────────────
+            function refreshLines() {
+                if (!ctx.session) return Promise.resolve();
+                return api('/packing/session/' + ctx.session.id).then(function (d) {
+                    ctx.lines = d.lines || []; ctx.unacked = Number(d.unacked) || 0;
+                    ctx.session = d.session || ctx.session;
+                    paint();
+                }, function () {});
+            }
+            function heartbeat() {
+                if (!fStation.value) return Promise.resolve();
+                return api('/packing/poll', { method: 'POST', body: { stationCode: fStation.value } }).then(function (d) {
+                    ctx.session = d.session || null;
+                    ctx.pending = d.pending || null;
+                    if (d.session) { ctx.session.pending = ctx.pending; refreshLines(); }
+                    else { paint(); }
+                    if (d.pending && d.pending.cancel) toast('This order was CANCELLED mid-pack. Stop — do not ship it.', 'bad');
+                }, function () {});
+            }
+            function raiseException() {
+                formModal({ title: 'Raise a packing exception', fields: [
+                    { key: 'type', label: 'Exception', type: 'select', required: true, options: EXC_TYPES_UI.map(function (t) { return { value: t, label: t }; }) },
+                    { key: 'note', label: 'What happened', placeholder: 'be specific — a supervisor decides on this' }
+                ], submit: function (v) {
+                    return api('/exceptions', { method: 'POST', body: { orderRef: ctx.session.orderRef, sessionId: ctx.session.id, type: v.type, note: v.note || null } })
+                        .then(function () { toast('Exception raised. A different supervisor must decide it before this order can ship.'); heartbeat(); });
+                } });
+            }
+            function paint() {
+                body.textContent = '';
+                if (!ctx.session) {
+                    body.appendChild(h('div', { class: 'wms-empty', text: 'Pick a station, then start an order. A pack with no live session cannot be recorded, so nothing is shown until one exists.' }));
+                    return;
+                }
+                var s = ctx.session;
+                body.appendChild(h('div', { class: 'wms-toolbar' }, [
+                    h('strong', { text: s.orderRef + ' · ' + s.status + ' · bin ' + (s.packingLocation || '—') }),
+                    h('span', { class: 'wms-muted', text: 'started by ' + (s.startedBy || '—') })
+                ]));
+                body.appendChild(videoBlock());
+                if (ctx.pending && ctx.pending.cancel) body.appendChild(h('div', { class: 'wms-stop', text: 'CANCEL PENDING — this order was cancelled while packing. Stop and set the parcel aside.' }));
+                var scanRow = h('div', { class: 'wms-toolbar' });
+                var warn = h('div', { 'data-warn': '' });
+                ctx.warnHost = warn;
+                if (ctx.warnScan && ctx.unacked > 0) paintWarningOverlay(ctx.warnScan);
+                if (canPack) { scanRow.appendChild(scanInput); scanRow.appendChild(banner); }
+                scanRow.appendChild(warn);
+                body.appendChild(scanRow);
+                body.appendChild(tbl([
+                    { key: 'skuKey', label: 'SKU' },
+                    { key: 'scanned', label: 'Scanned / required', align: 'right', render: function (r) { return fmtQty(r.scanned) + ' / ' + fmtQty(r.required); } },
+                    { key: 'state', label: '', render: function (r) { return Number(r.scanned) >= Number(r.required) ? 'complete' : 'waiting'; } }
+                ], ctx.lines, { empty: 'No manifest lines yet.' }));
+                if (ctx.unacked > 0) body.appendChild(h('div', { class: 'wms-note', text: 'Acknowledge ' + ctx.unacked + ' warning scan(s) — completion is blocked until you do.' }));
+                if (canPack) {
+                    var acts = h('div', { class: 'wms-toolbar' });
+                    acts.appendChild(btn('Complete packing', function () {
+                        api('/packing/complete', { method: 'POST', body: { sessionId: s.id } }).then(function (d) {
+                            toast('Packed ' + ((d.packed || []).reduce(function (t, p) { return t + (p.qty || 0); }, 0)) + ' unit(s).');
+                            ctx.session = null; ctx.lines = []; heartbeat();
+                        }, function (err) {
+                            // The server owns the gates; its refusal is shown verbatim.
+                            toast((err && err.message) || 'Completion refused.', 'bad');
+                        });
+                    }));
+                    acts.appendChild(btn('Abort pack', function () {
+                        formModal({ title: 'Abort this pack', danger: true, fields: [{ key: 'reason', label: 'Reason', required: true, hint: 'Every unit returns to the EXACT shelf it was picked from.' }], submit: function (v) {
+                            return api('/packing/abort', { method: 'POST', body: { sessionId: s.id, reason: v.reason } }).then(function (d) {
+                                toast((d.unitsReturned != null ? (d.unitsReturned + ' unit(s) returned to their exact shelves.') : 'Aborted.'));
+                                ctx.session = null; ctx.lines = []; heartbeat();
+                            });
+                        } });
+                    }));
+                    acts.appendChild(btn('Raise exception', function () { raiseException(); }));
+                    body.appendChild(acts);
+                }
+            }
+
+            loadStations().then(function (items) {
+                if (!items.length) { status.textContent = canEditStations ? 'No packing station registered yet. Register one to begin.' : 'No packing station is registered. Ask a supervisor to open one under Locations.'; }
+                paint();
+            });
+            fStation.addEventListener('change', function () { heartbeat(); });
+            // §9.3 station heartbeat + idle detection; pause when the tab is hidden.
+            state._poll = poll(function () { return heartbeat(); }, Number(state._heartbeatMs) || 15000, { whenVisible: true });
+            return ctx;
+        }
+
+        // ── Exceptions (§9.6) — four-eyes ──────────────────────────────────
+        function mountExceptions(container) {
+            var canSupervise = can(state.caps, 'pack.supervise');
+            var ref = { reload: function () {} };
+            var handle = mountCursorList(container, {
+                path: '/exceptions', empty: 'No open exceptions. Packing is clean.',
+                actions: [btn('Refresh', function () { ref.reload(); })],
+                cols: [
+                    { key: 'raisedAt', label: 'When', render: function (r) { return fmtDate(r.raisedAt); } },
+                    { key: 'orderRef', label: 'Order' },
+                    { key: 'type', label: 'Exception' },
+                    { key: 'note', label: 'Note', render: function (r) { return r.note || '—'; } },
+                    { key: 'raisedBy', label: 'Raised by' },
+                    { key: 'status', label: 'Status' },
+                    { key: 'a', label: '', render: function (r) {
+                        if (r.status !== 'Open') return '—';
+                        if (!canSupervise) return h('span', { class: 'wms-muted', text: 'needs a supervisor' });
+                        return btn('Decide', function () { decide(r, ref); });
+                    } }
+                ]
+            });
+            if (handle && handle.reload) ref.reload = handle.reload;
+            function decide(r, refresh) {
+                var opts = RESOLUTIONS_UI.filter(function (x) {
+                    // §9.6: ApproveWithoutVideo exists ONLY for the camera/upload types.
+                    return x.value !== 'ApproveWithoutVideo' || NO_VIDEO_EXC_UI.indexOf(r.type) !== -1;
+                });
+                formModal({ title: 'Exception #' + r.id + ' · ' + r.type, fields: [
+                    { key: 'resolution', label: 'Decision', type: 'select', required: true, options: opts },
+                    { key: 'note', label: 'Decision note' },
+                    { key: 'supervisorUsername', label: 'Supervisor username', required: true, hint: 'Four-eyes: this must be YOU, and never the person who raised it.' },
+                    { key: 'supervisorSecret', label: 'Supervisor password', type: 'password', required: true, hint: 'Checked against your Hub credential. Never stored or logged.' }
+                ], submit: function (v) {
+                    return api('/exceptions/' + r.id + '/resolve', { method: 'POST', body: { resolution: v.resolution, note: v.note || null, supervisorUsername: v.supervisorUsername, supervisorSecret: v.supervisorSecret } })
+                        .then(function (d) { toast(d.exception.status === 'Aborted' ? 'Aborted — units returned to their exact shelves.' : ('Resolved: ' + d.exception.status)); refresh.reload(); });
+                } });
+            }
+            return ref;
+        }
+
+        // ── Packing videos (§10) ───────────────────────────────────────────
+        function mountVideos(container) {
+            var ref = { reload: function () {} };
+            var handle = mountCursorList(container, {
+                path: '/videos', empty: 'No packing footage recorded yet.',
+                search: true, searchPlaceholder: 'Order number…',
+                filters: [{ key: 'status', label: 'Status', options: ['NotStarted', 'Recording', 'Uploading', 'Completed', 'Failed', 'ExceptionApproved'].map(function (s) { return { value: s, label: s }; }) }],
+                cols: [
+                    { key: 'orderRef', label: 'Order' },
+                    { key: 'status', label: 'Status' },
+                    { key: 'backend', label: 'Backend', render: function (r) { return r.backend === 'r2' ? 'Cloudflare R2' : (r.backend + (r.real ? '' : ' · MOCK')); } },
+                    { key: 'parts', label: 'Parts', align: 'right', render: function (r) { return fmtQty(r.uploadedParts) + ' / ' + fmtQty(r.totalParts); } },
+                    { key: 'markers', label: 'Scan markers', align: 'right', render: function (r) { return fmtQty(r.markers); } },
+                    { key: 'retainUntil', label: 'Retain until', render: function (r) { return r.retainUntil ? fmtDate(r.retainUntil) : 'not delivered'; } },
+                    { key: 'legalHold', label: 'Hold', render: function (r) { return r.legalHold ? 'LEGAL HOLD' : '—'; } },
+                    { key: 'a', label: '', render: function (r) {
+                        var wrap = h('span');
+                        if (r.status === 'Completed' || r.status === 'ExceptionApproved') {
+                            wrap.appendChild(btn('Watch', function () { openMedia(r, 'view'); }));
+                            wrap.appendChild(btn('Download', function () { openMedia(r, 'download'); }));
+                        }
+                        wrap.appendChild(btn(r.legalHold ? 'Clear hold' : 'Legal hold', function () { hold(r); }));
+                        return wrap;
+                    } }
+                ]
+            });
+            if (handle && handle.reload) ref.reload = handle.reload;
+            // A view/download is a short-lived presign and an audit row (§10.3, §19).
+            function openMedia(r, kind) {
+                api('/videos/view', { method: 'POST', body: { orderRef: r.orderRef, kind: kind } }).then(function (d) {
+                    var body = h('div');
+                    body.appendChild(h('p', { class: 'wms-muted', text: (d.real ? 'Streaming from Cloudflare R2.' : 'MOCK backend — this URL is not a real object, so nothing plays. The view itself IS audited.') }));
+                    if (d.real) body.appendChild(h('video', { class: 'wms-player', src: d.url, controls: 'controls', playsinline: 'playsinline' }));
+                    else body.appendChild(h('p', { text: 'Storage: ' + d.backend + ' · expires ' + fmtDate(d.expiresAt) }));
+                    modal({ title: (kind === 'download' ? 'Download ' : 'Watch ') + r.orderRef, body: body });
+                    ref.reload();
+                }, function (err) { toast((err && err.message) || 'That footage is not playable.', 'bad'); });
+            }
+            function hold(r) {
+                formModal({ title: (r.legalHold ? 'Clear' : 'Set') + ' legal hold · ' + r.orderRef, fields: [
+                    { key: 'reason', label: 'Reason', required: !r.legalHold, hint: 'A hold stops the retention purge whatever the clock says.' }
+                ], submit: function (v) {
+                    return api('/videos/legal-hold', { method: 'POST', body: { orderRef: r.orderRef, hold: !r.legalHold, reason: v.reason || null } }).then(function () { toast(r.legalHold ? 'Hold cleared.' : 'Legal hold set.'); ref.reload(); });
+                } });
+            }
+            return ref;
+        }
+
+        // ── Packer performance (§14 Insight) — read-only ───────────────────
+        function mountPerformance(container) {
+            var card = h('div', { class: 'ict-card' });
+            var host = h('div');
+            var note = h('div', { class: 'wms-note' });
+            card.appendChild(note); card.appendChild(host); container.appendChild(card);
+            note.textContent = 'Counts come straight from the packing sessions — nothing here is estimated.';
+            function load() {
+                host.textContent = 'Loading…';
+                api('/performance/packers').then(function (d) {
+                    var items = d.items || [];
+                    state._performance = items;
+                    host.textContent = '';
+                    host.appendChild(tbl([
+                        { key: 'username', label: 'Packer' },
+                        { key: 'completed', label: 'Packs', align: 'right', render: function (r) { return fmtQty(r.completed); } },
+                        { key: 'started', label: 'Started', align: 'right', render: function (r) { return fmtQty(r.started); } },
+                        { key: 'unitsPacked', label: 'Units', align: 'right', render: function (r) { return fmtQty(r.unitsPacked); } },
+                        { key: 'avgSeconds', label: 'Avg / pack', align: 'right', render: function (r) { return r.avgSeconds ? (r.avgSeconds + 's') : '—'; } },
+                        { key: 'wrongSku', label: 'Wrong SKU', align: 'right', render: function (r) { return fmtQty(r.wrongSku); } },
+                        { key: 'excess', label: 'Excess', align: 'right', render: function (r) { return fmtQty(r.excess); } },
+                        { key: 'a', label: '', render: function (r) { return btn('Scan detail', function () { drill(r); }); } }
+                    ], items, { empty: 'No packing sessions yet.' }));
+                }, function (err) { host.textContent = ''; toast((err && err.message) || 'Could not load performance.', 'bad'); });
+            }
+            function drill(r) {
+                api('/performance/scans?username=' + encodeURIComponent(r.username) + '&limit=50').then(function (d) {
+                    var body = h('div');
+                    body.appendChild(tbl([
+                        { key: 'at', label: 'When', render: function (x) { return fmtDate(x.at); } },
+                        { key: 'orderRef', label: 'Order' },
+                        { key: 'result', label: 'Read' },
+                        { key: 'barcode', label: 'Scanned', render: function (x) { return x.barcode || '—'; } },
+                        { key: 'scannedSku', label: 'Resolved SKU', render: function (x) { return x.scannedSku || '—'; } },
+                        { key: 'acknowledged', label: 'Acked', render: function (x) { return x.acknowledged ? 'yes' : 'no'; } }
+                    ], d.items || [], { empty: 'No rejected reads — clean packing.' }));
+                    modal({ title: r.username + ' · rejected reads', body: body });
+                }, function (err) { toast((err && err.message) || 'Could not load the scan detail.', 'bad'); });
+            }
+            load();
+        }
+
+        // ── Users and roles (§17) — the SAME hub_operators roster ──────────
+        function mountUsers(container) {
+            var lead = h('div', { class: 'wms-note', text: 'These are the existing Hub operator accounts. WMS does not create a second login — it only assigns a WMS role and an access state. Changing either takes effect on the operator’s next request.' });
+            container.appendChild(lead);
+            var card = h('div', { class: 'ict-card' });
+            var host = h('div');
+            card.appendChild(host); container.appendChild(card);
+            var matrixBtn = btn('Permission matrix', function () { showMatrix(); });
+            card.insertBefore(matrixBtn, host);
+            function load() {
+                host.textContent = 'Loading…';
+                api('/users').then(function (d) {
+                    var items = d.items || [];
+                    state._users = items;
+                    host.textContent = '';
+                    host.appendChild(tbl([
+                        { key: 'username', label: 'Operator' },
+                        { key: 'name', label: 'Name', render: function (r) { return r.name || '—'; } },
+                        { key: 'role', label: 'WMS role', render: function (r) { return r.role + (r.roleLabel ? (' · ' + r.roleLabel) : ''); } },
+                        { key: 'status', label: 'WMS access' },
+                        { key: 'isActive', label: 'Hub account', render: function (r) { return r.isActive === false ? 'disabled' : 'enabled'; } },
+                        { key: 'a', label: '', render: function (r) {
+                            if (!can(state.caps, 'users.manage')) return '—';
+                            var wrap = h('span');
+                            wrap.appendChild(btn('Change role', function () { changeRole(r, load); }));
+                            wrap.appendChild(btn(r.status === 'Active' ? 'Deactivate' : 'Reactivate', function () { changeStatus(r, load); }));
+                            return wrap;
+                        } }
+                    ], items, { empty: 'No operators on the roster.' }));
+                }, function (err) { host.textContent = ''; toast((err && err.message) || 'Could not load the roster.', 'bad'); });
+            }
+            function changeRole(r, refresh) {
+                api('/roles').then(function (m) {
+                    formModal({ title: 'WMS role · ' + r.username, fields: [
+                        { key: 'role', label: 'Role', type: 'select', required: true, options: (m.roles || []).map(function (x) { return { value: x, label: (m.labels && m.labels[x]) || x }; }), value: r.role, hint: 'The last active admin cannot be demoted.' }
+                    ], submit: function (v) {
+                        return api('/users/role', { method: 'POST', body: { username: r.username, role: v.role } }).then(function () { toast(r.username + ' is now a ' + v.role + '.'); refresh(); });
+                    } });
+                }, function (err) { toast((err && err.message) || 'Could not load the roles.', 'bad'); });
+            }
+            function changeStatus(r, refresh) {
+                var next = r.status === 'Active' ? 'Inactive' : 'Active';
+                formModal({ title: (next === 'Inactive' ? 'Deactivate ' : 'Reactivate ') + r.username, danger: next === 'Inactive', fields: [
+                    { key: 'confirm', label: 'Type ' + next.toUpperCase() + ' to confirm', required: true, hint: next === 'Inactive' ? 'They lose WMS access on their very next request.' : '' }
+                ], submit: function (v) {
+                    if (String(v.confirm).toUpperCase() !== next.toUpperCase()) return Promise.reject(new Error('Confirmation does not match.'));
+                    return api('/users/status', { method: 'POST', body: { username: r.username, status: next } }).then(function () { toast(r.username + ' ' + next.toLowerCase() + '.'); refresh(); });
+                } });
+            }
+            function showMatrix() {
+                api('/roles').then(function (m) {
+                    var perms = (m.matrix || []);
+                    var roles = m.roles || [];
+                    var cols = [{ key: 'permission', label: 'Capability' }].concat(roles.map(function (role) { return { key: role, label: role, align: 'center' }; }));
+                    var rows = perms.map(function (p) {
+                        var row = { permission: p.permission };
+                        roles.forEach(function (role) { row[role] = (p.granted || []).indexOf(role) !== -1 ? '✓' : '—'; });
+                        return row;
+                    });
+                    var body = h('div');
+                    body.appendChild(h('p', { class: 'wms-muted', text: 'Grants are defined in code and printed here — this screen assigns roles, it cannot edit permissions.' }));
+                    body.appendChild(tbl(cols, rows, { empty: 'No capabilities defined.' }));
+                    modal({ title: 'WMS permission matrix', body: body });
+                }, function (err) { toast((err && err.message) || 'Could not load the matrix.', 'bad'); });
+            }
+            load();
+        }
+
+        // ── Integrations (§14, §19) — actual status only ───────────────────
+        function mountIntegrations(container) {
+            var STATE_UI = {
+                live_verified: { text: 'LIVE VERIFIED', cls: 'ok' },
+                credentials_present: { text: 'Credentials present — not live-verified', cls: 'warn' },
+                not_configured: { text: 'Not configured', cls: 'bad' },
+                mock_backend: { text: 'MOCK backend — no real storage', cls: 'warn' },
+                probe_failed: { text: 'Probe failed', cls: 'bad' }
+            };
+            var card = h('div', { class: 'ict-card' });
+            var note = h('div', { class: 'wms-note' });
+            var host = h('div');
+            card.appendChild(note); card.appendChild(host); container.appendChild(card);
+            function load() {
+                host.textContent = 'Loading…';
+                api('/integrations').then(function (d) {
+                    var items = d.items || [];
+                    state._integrations = items;
+                    note.textContent = 'Checked ' + fmtDate(d.checkedAt) + '. This screen reports what the environment actually holds — it never claims a handshake it did not perform.';
+                    host.textContent = '';
+                    host.appendChild(tbl([
+                        { key: 'name', label: 'Integration' },
+                        { key: 'state', label: 'Status', render: function (r) {
+                            var ui = STATE_UI[r.state] || { text: r.state, cls: 'muted' };
+                            return h('span', { class: 'wms-state ' + ui.cls, text: ui.text });
+                        } },
+                        { key: 'missingEnv', label: 'Missing variables', render: function (r) { return (r.missingEnv && r.missingEnv.length) ? r.missingEnv.join(', ') : '—'; } },
+                        { key: 'detail', label: 'Detail', render: function (r) { return r.detail || r.note || '—'; } }
+                    ], items, { empty: 'No integrations described.' }));
+                    var r2 = items.filter(function (x) { return /R2/.test(x.name); })[0];
+                    if (r2 && r2.backend === 'mock') {
+                        host.appendChild(h('div', { class: 'wms-note', text: 'Packing video is running on the mock backend. Parts are recorded and hashed, but no bytes are stored. Set WMS_VIDEO_STORAGE=r2 plus the four WMS_R2_* variables in Render, then re-test one real staging upload before relying on evidence.' }));
+                    }
+                    host.appendChild(btn('Refresh', function () { load(); }));
+                }, function (err) { host.textContent = ''; toast((err && err.message) || 'Could not read integration status.', 'bad'); });
+            }
+            load();
+        }
+
         var SCREENS = {
             counts: mountCounts,
             dashboard: mountDashboard,
@@ -1456,7 +2059,13 @@
             'purchase-orders': mountPurchaseOrders,
             manufacturers: mountManufacturers,
             'demand-events': mountDemandEvents,
-            audit: mountAudit
+            audit: mountAudit,
+            station: mountStation,
+            exceptions: mountExceptions,
+            videos: mountVideos,
+            performance: mountPerformance,
+            users: mountUsers,
+            integrations: mountIntegrations
         };
 
         function renderRoute(id) {

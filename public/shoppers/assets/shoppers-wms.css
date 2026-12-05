@@ -223,6 +223,22 @@
 .wms-field label { font-size: .78rem; color: var(--wms-muted); }
 .wms-zpl { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .74rem; white-space: pre-wrap; word-break: break-all; background: var(--wms-raised); border: 1px solid var(--wms-line); border-radius: 8px; padding: .6rem; max-height: 14rem; overflow: auto; }
 
+/* Phase 6: packing station, video and integration states (§16 monochrome —
+   severity is carried by border SHAPE and the written word, never colour) */
+.wms-scanack { font-family: Outfit, sans-serif; font-size: .9rem; font-weight: 600; padding: .5rem .8rem; border-radius: 8px; background: var(--wms-raised); border: 1px solid var(--wms-line); min-height: 1.2rem; }
+.wms-scanack.is-ok { border: 2px solid #fff; }
+.wms-scanack.is-bad { border: 3px double #fff; text-transform: uppercase; letter-spacing: .03em; }
+.wms-scanack.is-muted { border-left: 3px dotted var(--wms-line); border-top: none; border-right: none; border-bottom: none; font-weight: 400; color: var(--wms-muted); }
+.wms-warnbox { margin-top: .5rem; padding: .7rem .9rem; border: 3px double #fff; border-radius: 10px; background: var(--wms-raised); }
+.wms-warnbox p { margin: 0 0 .6rem; font-size: .9rem; }
+.wms-videostrip { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin: .6rem 0; padding: .5rem .7rem; border: 1px dashed var(--wms-line); border-radius: 8px; }
+.wms-stop { padding: .9rem 1rem; border: 3px double #fff; border-radius: 10px; font-family: Outfit, sans-serif; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; margin: .6rem 0; }
+.wms-preview, .wms-player { width: 100%; max-width: 34rem; background: #000; border-radius: 8px; margin: .4rem 0; }
+.wms-state { font-size: .82rem; font-weight: 600; padding: .2rem .5rem; border-radius: 6px; border: 1px solid var(--wms-line); white-space: nowrap; }
+.wms-state.ok { border: 2px solid #fff; }
+.wms-state.warn { border: 1px dashed #fff; }
+.wms-state.bad { border: 3px double #fff; text-transform: uppercase; letter-spacing: .03em; }
+
 /* print: hide chrome, expand tables, stamp footer (§16.3) */
 @media print {
     #wmsSidebar, #wmsToggle, .wms-toasts, .inv-header { display: none !important; }
