@@ -33,23 +33,37 @@ const SKU_LOCK_PREFIX = 'wms:sku:';
 /**
  * Run `work(client)` inside one transaction. Mirrors withOrderLock() in
  * shoppersInventoryService.js verbatim in shape so reviewers see one idiom.
+ *
+ * DUAL-MODE (additive, backward compatible): when handed a live client that is
+ * already inside a caller's transaction — identified by having BOTH `.query` and
+ * `.release` (a client checked out from a pool carries `.release`; a Pool does
+ * NOT) — it runs `work(client)` inline instead of reconnecting. This is what lets
+ * Phase 6 pack a whole multi-line order through reservations-db in ONE transaction
+ * (the plan's §9.4 requirement) without silently taking a second pool slot. A real
+ * pool still owns BEGIN/COMMIT; a genuine non-pool, non-client argument still fails
+ * closed with WMS_NO_DATABASE.
  */
 async function withTransaction(dbPool, work) {
-    if (!dbPool || typeof dbPool.connect !== 'function') {
-        throw createWmsError('WMS_NO_DATABASE', 'A database pool is required.', 503);
+    // A live client from a pool exposes .release; a Pool never does. Run inline.
+    if (dbPool && typeof dbPool.query === 'function' && typeof dbPool.release === 'function') {
+        return work(dbPool);
     }
-    const client = await dbPool.connect();
-    try {
-        await client.query('BEGIN');
-        const result = await work(client);
-        await client.query('COMMIT');
-        return result;
-    } catch (error) {
-        try { await client.query('ROLLBACK'); } catch (_) { /* preserve the original failure */ }
-        throw error;
-    } finally {
-        client.release();
+    // A real pool owns the connection lifecycle: check out, BEGIN, work, COMMIT.
+    if (dbPool && typeof dbPool.connect === 'function' && typeof dbPool.release !== 'function') {
+        const client = await dbPool.connect();
+        try {
+            await client.query('BEGIN');
+            const result = await work(client);
+            await client.query('COMMIT');
+            return result;
+        } catch (error) {
+            try { await client.query('ROLLBACK'); } catch (_) { /* preserve the original failure */ }
+            throw error;
+        } finally {
+            client.release();
+        }
     }
+    throw createWmsError('WMS_NO_DATABASE', 'A database pool is required.', 503);
 }
 
 /** Advisory transaction lock for one SKU. Released automatically at COMMIT. */

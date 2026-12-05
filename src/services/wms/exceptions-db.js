@@ -1,0 +1,201 @@
+'use strict';
+
+/**
+ * WMS Phase 6 — packing exceptions and four-eyes supervisor approval (§9.6).
+ *
+ * A packer raises an exception; only a DIFFERENT person who holds pack.supervise
+ * may resolve it, and only after proving knowledge of their own Hub credential
+ * (step-up). The three resolution paths map onto real effects:
+ *   Resume             → packing continues
+ *   Abort              → units back on their EXACT shelves (reservations-db)
+ *   ApproveWithoutVideo→ video ExceptionApproved (allowed only for the two
+ *                        camera/upload types; also a DB CHECK)
+ *
+ * The supervisor's secret is verified through an injected `verifySupervisor`
+ * callback (the route supplies a bcrypt check against hub_operators — no second
+ * credential store, §17). The secret is NEVER stored, logged or returned; this
+ * module only records that a step-up succeeded in wms_supervisor_approvals.
+ */
+
+const { createWmsError } = require('./ledger');
+const identity = require('./identity');
+const perms = require('./permissions');
+const reservationsDb = require('./reservations-db');
+const ledgerDb = require('./ledger-db');
+const { withTransaction, toWmsError } = require('./wmsDb');
+
+const EXC_TYPES = Object.freeze([
+    'Product missing from shelf', 'Barcode damaged', 'Product has no barcode',
+    'Wrong SKU from manufacturer', 'Shopify order mismatch', 'Order changed during packing',
+    'Camera failure', 'Video upload failure', 'Scanner failure', 'Duplicate order',
+    'Inventory shortage', 'Product damaged', 'Wrong size discovered', 'Quantity discrepancy'
+]);
+const RESOLUTIONS = Object.freeze(['Resume', 'Abort', 'ApproveWithoutVideo']);
+const NO_VIDEO_TYPES = new Set(['Camera failure', 'Video upload failure']);
+
+function actorOf(actor) { return String(actor || 'system').slice(0, 120); }
+function shape(row) {
+    if (!row) return null;
+    return {
+        id: Number(row.id), orderRef: row.order_ref, sessionId: row.session_id == null ? null : Number(row.session_id),
+        stationId: row.station_id == null ? null : Number(row.station_id), type: row.type, note: row.note,
+        status: row.status, resolution: row.resolution, raisedBy: row.raised_by, raisedAt: row.raised_at,
+        resolvedBy: row.resolved_by, resolvedAt: row.resolved_at
+    };
+}
+
+async function raiseException(dbPool, { orderRef, sessionId = null, stationId = null, type, note = null, actor = 'system', now = new Date() } = {}) {
+    if (!EXC_TYPES.includes(type)) throw createWmsError('WMS_UNKNOWN_EXCEPTION_TYPE', `"${type}" is not a recognised exception type.`, 422);
+    const ref = identity.normalizeOrderRef(orderRef);
+    return withTransaction(dbPool, async (client) => {
+        const res = await client.query(
+            `INSERT INTO wms_exceptions (order_ref, session_id, station_id, type, note, status, raised_by, raised_at)
+             VALUES ($1,$2,$3,$4,$5,'Open',$6,$7) RETURNING *`,
+            [ref, sessionId == null ? null : Number(sessionId), stationId == null ? null : Number(stationId),
+                type, note ? String(note).slice(0, 2000) : null, actorOf(actor), now]);
+        const row = res.rows[0];
+        if (sessionId) {
+            await client.query("UPDATE wms_pack_sessions SET status = 'Exception', updated_at = $2 WHERE id = $1 AND status = 'Open'", [Number(sessionId), now]);
+        }
+        await client.query(`INSERT INTO wms_order_events (order_ref, type, detail, actor) VALUES ($1,'Exception raised',$2,$3)`,
+            [ref, type, actorOf(actor)]);
+        await ledgerDb.writeAudit(client, { actor: actorOf(actor), action: 'wms.exception.raise', entity: 'exception', entityKey: String(row.id), detail: JSON.stringify({ type, orderRef: ref }) });
+        return { exception: shape(row) };
+    }).catch((err) => { if (err && err.code && String(err.code).startsWith('WMS_')) throw err; throw toWmsError(err, 'Could not raise exception'); });
+}
+
+/**
+ * Listing for the Exceptions screen. It returns the shell's cursor-list contract
+ * (§I.11 — `{rows, limit, nextCursor}`, the same shape Reports and the Audit log
+ * use) because that is what mountCursorList consumes; an `items` payload would
+ * render as an empty table. Paging is a keyset on (raised_at, id), never OFFSET.
+ */
+async function listExceptions(dbPool, { status = 'Open', limit = 100, cursor = null } = {}) {
+    const cap = Math.min(Math.max(Number(limit) || 100, 1), 500);
+    const params = [];
+    const where = [];
+    if (status && status !== 'all') { params.push(String(status)); where.push(`status = $${params.length}`); }
+    const cur = splitCursor(cursor);
+    if (cur) {
+        params.push(cur.ts, cur.id);
+        where.push(`(raised_at, id) < ($${params.length - 1}, $${params.length})`);
+    }
+    params.push(cap);
+    const client = await dbPool.connect();
+    try {
+        const res = await client.query(
+            `SELECT * FROM wms_exceptions ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+              ORDER BY raised_at DESC, id DESC LIMIT $${params.length}`, params);
+        const rows = (res.rows || []).map(shape);
+        const last = rows[rows.length - 1];
+        return { rows, limit: cap, nextCursor: (rows.length === cap && last) ? `${new Date(last.raisedAt).getTime()}:${last.id}` : null };
+    } finally { client.release(); }
+}
+
+// Opaque "<epoch ms>:<id>" cursor. Junk is ignored rather than thrown, so a
+// hand-edited URL falls back to the first page instead of erroring the screen.
+function splitCursor(cursor) {
+    if (cursor == null || cursor === '') return null;
+    const m = /^(\d+):(\d+)$/.exec(String(cursor));
+    if (!m) return null;
+    return { ts: new Date(Number(m[1])), id: Number(m[2]) };
+}
+
+async function countOpen(dbPool) {
+    const client = await dbPool.connect();
+    try {
+        const res = await client.query("SELECT COUNT(*)::int AS n FROM wms_exceptions WHERE status = 'Open'");
+        return Number(res.rows[0].n);
+    } finally { client.release(); }
+}
+
+/**
+ * Resolve an exception. The requester (session raiser) and the approver must be
+ * different people, the approver must hold pack.supervise and pass step-up, and
+ * ApproveWithoutVideo is reserved for the camera/upload types.
+ *
+ * @param {Function} verifySupervisor async (username, secret) => bool. Injected so
+ *        this module never touches bcrypt; when absent the resolution is refused.
+ */
+async function resolveException(dbPool, {
+    exceptionId, resolution, note = null, actor = 'system',
+    supervisorUsername, supervisorSecret, verifySupervisor, now = new Date()
+} = {}) {
+    if (!RESOLUTIONS.includes(resolution)) throw createWmsError('WMS_UNKNOWN_RESOLUTION', 'Resolution must be Resume, Abort or ApproveWithoutVideo.', 422);
+    if (typeof verifySupervisor !== 'function') {
+        throw createWmsError('WMS_STEP_UP_UNAVAILABLE', 'Supervisor verification is not configured; the exception cannot be resolved.', 503);
+    }
+    const supervisor = String(supervisorUsername || '').trim();
+    if (!supervisor || !supervisorSecret) throw createWmsError('WMS_SUPERVISOR_REQUIRED', 'Supervisor username and secret are required.', 422);
+
+    return withTransaction(dbPool, async (client) => {
+        const exc = (await client.query('SELECT * FROM wms_exceptions WHERE id = $1 FOR UPDATE', [Number(exceptionId)])).rows[0];
+        if (!exc) throw createWmsError('WMS_EXCEPTION_NOT_FOUND', 'No such exception.', 404);
+        if (exc.status !== 'Open') return { replayed: true, exception: shape(exc) };
+
+        // Four-eyes: not yourself.
+        perms.assertNotSelfApproval({ requester: exc.raised_by, approver: supervisor, what: 'exception' });
+
+        // The approver must be a real, active Hub operator with pack.supervise.
+        const op = (await client.query('SELECT id, username, wms_role, wms_status, is_active, approval_pin_hash, password_hash FROM hub_operators WHERE username = $1', [supervisor])).rows[0];
+        if (!op || op.is_active === false) throw createWmsError('WMS_SUPERVISOR_UNKNOWN', 'That supervisor account does not exist or is inactive.', 403);
+        if (!perms.roleHasPermission(perms.normalizeRole(op.wms_role), 'pack.supervise')) {
+            throw createWmsError('WMS_FORBIDDEN', `Your role cannot approve packing exceptions: Release locks, approve exceptions.`, 403);
+        }
+        // Step-up: prove the secret belongs to THIS account (never logged).
+        const ok = await verifySupervisor(op, supervisorSecret);
+        if (!ok) throw createWmsError('WMS_BAD_CREDENTIALS', 'Supervisor credentials are incorrect.', 401);
+
+        if (resolution === 'ApproveWithoutVideo' && !NO_VIDEO_TYPES.has(exc.type)) {
+            throw createWmsError('WMS_NO_VIDEO_NOT_ALLOWED', 'Without-video approval is only for Camera failure or Video upload failure.', 409);
+        }
+
+        let newStatus;
+        if (resolution === 'Resume') newStatus = 'Resume';
+        else if (resolution === 'Abort') newStatus = 'Aborted';
+        else newStatus = 'ApprovedNoVideo';
+
+        await client.query(
+            `UPDATE wms_exceptions SET status = $2, resolution = $3, resolution_note = $4, resolved_by = $5, resolved_at = $6, updated_at = $6
+              WHERE id = $1`,
+            [Number(exc.id), newStatus, resolution, note ? String(note).slice(0, 2000) : null, supervisor, now]
+        );
+
+        if (exc.session_id) {
+            if (resolution === 'Abort') {
+                await reservationsDb.abortPacking(client, { orderRef: exc.order_ref, actor: supervisor, reason: `Exception abort: ${exc.type}` });
+                await client.query(`UPDATE wms_pack_sessions SET status = 'Cancelled', aborted_at = $2, abort_reason = $3, updated_at = $2 WHERE id = $1`,
+                    [Number(exc.session_id), now, String(`Exception abort: ${exc.type}`).slice(0, 255)]);
+            } else if (resolution === 'ApproveWithoutVideo') {
+                await client.query("UPDATE wms_videos SET status = 'ExceptionApproved', updated_at = $2 WHERE order_ref = $1", [exc.order_ref, now]);
+                await client.query("UPDATE wms_pack_sessions SET status = 'Open', video_status = 'ExceptionApproved', updated_at = $2 WHERE id = $1", [Number(exc.session_id), now]);
+            } else { // Resume
+                await client.query("UPDATE wms_pack_sessions SET status = 'Open', updated_at = $2 WHERE id = $1 AND status = 'Exception'", [Number(exc.session_id), now]);
+            }
+        }
+
+        await client.query(
+            `INSERT INTO wms_supervisor_approvals (exception_id, requestor, approver, approver_scope, step_up_ok, at)
+             VALUES ($1,$2,$3,'pack.supervise',TRUE,$4)`,
+            [Number(exc.id), exc.raised_by, supervisor, now]
+        );
+        await client.query(`INSERT INTO wms_order_events (order_ref, type, detail, actor) VALUES ($1,'Exception resolved',$2,$3)`,
+            [exc.order_ref, `${resolution}`, supervisor]);
+        await ledgerDb.writeAudit(client, { actor: supervisor, action: 'wms.exception.resolve', entity: 'exception', entityKey: String(exc.id), detail: JSON.stringify({ resolution, raisedBy: exc.raised_by }) });
+
+        const done = (await client.query('SELECT * FROM wms_exceptions WHERE id = $1', [Number(exc.id)])).rows[0];
+        return { replayed: false, exception: shape(done) };
+    }).catch((err) => {
+        if (err && err.code && String(err.code).startsWith('WMS_')) throw err;
+        throw toWmsError(err, 'Could not resolve exception');
+    });
+}
+
+module.exports = {
+    EXC_TYPES,
+    RESOLUTIONS,
+    raiseException,
+    listExceptions,
+    countOpen,
+    resolveException
+};
