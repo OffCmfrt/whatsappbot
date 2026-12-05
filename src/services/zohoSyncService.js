@@ -110,6 +110,28 @@ async function syncOrderToZoho(shopifyOrder, { repairMissingInvoice = false } = 
             SELLER_STATE()
         );
 
+        // Detect 100%-discount orders (return coupon covers full price).
+        // Zoho Books subtracts a per-line discount from the PRE-TAX portion
+        // of the inclusive rate, so a ₹1,199 discount on a ₹1,199 line at 5%
+        // GST makes the pre-tax negative (1,142.38 − 1,199 = −56.62) and Books
+        // rejects the document. The invoice must be written at full price and
+        // the coupon amount recorded as a payment so stock moves and the
+        // ledger has a record of the dispatch.
+        const _r2 = (n) => Math.round((parseFloat(n) || 0) * 100) / 100;
+        const _itemsGross = _r2((shopifyOrder.line_items || [])
+            .reduce((s, li) => s + (parseFloat(li.price || 0) * (parseInt(li.quantity || 1))), 0));
+        const _totalDiscounts = _r2(parseFloat(shopifyOrder.total_discounts || 0));
+        const isFullCoupon = _itemsGross > 0 && _totalDiscounts >= _itemsGross - 0.01;
+
+        if (isFullCoupon) {
+            const couponCode = (shopifyOrder.discount_codes || [])[0]?.code || '';
+            console.log(`🎟️ Zoho sync #${orderId}: 100% coupon order — building invoice at full price (₹${_itemsGross}), coupon: ${couponCode}`);
+            invoice.line_items.forEach(li => { li.discount = 0; });
+            invoice.line_items = invoice.line_items.filter(
+                li => li.name !== 'Rounding Adjustment' && li.name !== 'Adjustment');
+            if (couponCode) invoice.notes = `Shopify Order #${orderId} — Coupon: ${couponCode}`;
+        }
+
         // Step 2: Resolve or create the customer in Zoho. The shipping
         // address (incl. state) is passed so the contact gets a billing
         // address state + gst_treatment 'consumer' — Books derives the
@@ -254,7 +276,10 @@ async function syncOrderToZoho(shopifyOrder, { repairMissingInvoice = false } = 
         // match Shopify EXACTLY. If Zoho Books computed a different net (native
         // integration override, rounding drift, etc.), patch the invoice with
         // a rounding adjustment line so totals align to the paise.
-        try {
+        // Skipped for full-coupon orders: the Zoho invoice is intentionally at
+        // list price (not the Shopify ₹0 net), so the delta check would undo
+        // the correction by re-applying the discount.
+        if (!isFullCoupon) try {
             const freshInvoice = await zohoService.getInvoice(zohoInvoice.invoice_id);
             if (freshInvoice) {
                 const r2 = (n) => Math.round((parseFloat(n) || 0) * 100) / 100;
@@ -266,40 +291,69 @@ async function syncOrderToZoho(shopifyOrder, { repairMissingInvoice = false } = 
                     .reduce((s, sl) => s + (parseFloat(sl.price) || 0), 0));
                 const shopifyNet = r2(itemsGross - totalDiscounts + shipping);
         
-                const zohoNet = r2((freshInvoice.line_items || []).reduce((s, l) => {
-                    return s + (parseFloat(l.rate || 0) * parseFloat(l.quantity || 1)) - (parseFloat(l.discount || 0));
-                }, 0));
+                // Compare against Zoho's ACTUAL reported grand total, not a
+                // re-derivation from line rate/discount. With is_inclusive_tax
+                // Books subtracts a line discount from the PRE-TAX part of the
+                // inclusive rate and then re-taxes the result, so a ₹64.95
+                // discount on a 5% line lowers the total by ₹68.20 (discount +
+                // its own GST). Re-deriving Σ(rate×qty − discount) returns
+                // ₹1,234.05 — equal to the Shopify net — so the old check saw
+                // delta 0 and left the invoice ₹3.25 short (order #76375:
+                // Shopify ₹1,234.05, Zoho ₹1,230.80). Fall back to the
+                // re-derivation only if the response carries no `total`.
+                const zohoNet = (freshInvoice.total !== undefined && freshInvoice.total !== null)
+                    ? r2(freshInvoice.total)
+                    : r2((freshInvoice.line_items || []).reduce((s, l) => {
+                        return s + (parseFloat(l.rate || 0) * parseFloat(l.quantity || 1)) - (parseFloat(l.discount || 0));
+                    }, 0));
         
                 const delta = r2(shopifyNet - zohoNet);
         
                 if (Math.abs(delta) > 0.01) {
-                    console.warn(`⚠️ Zoho sync #${orderId}: net mismatch ₹${Math.abs(delta).toFixed(2)} — auto-fixing with adjustment line`);
-                    try {
-                        // Patch the invoice: add a rounding adjustment line
-                        const existingLines = (freshInvoice.line_items || []).map(l => ({
-                            name: l.name,
-                            description: l.description || l.name,
-                            quantity: parseFloat(l.quantity || 1),
-                            rate: parseFloat(l.rate || 0),
-                            discount: parseFloat(l.discount || 0),
-                            item_id: l.item_id || undefined
-                        }));
-                        existingLines.push({
-                            name: 'Rounding Adjustment',
-                            description: 'Price alignment with Shopify',
-                            quantity: 1,
-                            rate: Math.abs(delta),
-                            discount: delta < 0 ? Math.abs(delta) : 0
-                        });
-                        await zohoService.updateInvoice(zohoInvoice.invoice_id, { line_items: existingLines });
-                        transformations.price_validation = { delta: 0, auto_fixed: true, original_delta: delta };
-                        console.log(`✅ Zoho sync #${orderId}: price auto-fixed (adjustment ₹${Math.abs(delta).toFixed(2)})`);
-                    } catch (fixErr) {
-                        console.warn(`⚠️ Zoho sync #${orderId}: auto-fix failed (${fixErr.message}) — flagged for review`);
-                        transformations.price_validation = {
-                            zoho_net: zohoNet, shopify_net: shopifyNet,
-                            delta: Math.abs(delta), flagged: true, auto_fix_failed: fixErr.message
-                        };
+                    // Sub-rupee leftovers are Books rounding each line's three
+                    // steps separately. Patching them appends a line the customer
+                    // reads as an accounting error, and Step 4.6 records the
+                    // payment from the reported total anyway, so the invoice
+                    // still closes at zero. Flag it; do not paper over it.
+                    if (Math.abs(delta) < 1) {
+                        console.log(`ℹ️ Zoho sync #${orderId}: ₹${Math.abs(delta).toFixed(2)} rounding dust — left as-is, invoice still settles to zero`);
+                        transformations.price_validation = { delta: Math.abs(delta), rounding_dust: true };
+                    } else {
+                        console.warn(`⚠️ Zoho sync #${orderId}: net mismatch ₹${Math.abs(delta).toFixed(2)} — auto-fixing with adjustment line`);
+                        try {
+                            // Patch the invoice: add a rounding adjustment line
+                            const existingLines = (freshInvoice.line_items || []).map(l => ({
+                                name: l.name,
+                                description: l.description || l.name,
+                                quantity: parseFloat(l.quantity || 1),
+                                rate: parseFloat(l.rate || 0),
+                                discount: parseFloat(l.discount || 0),
+                                item_id: l.item_id || undefined
+                            }));
+                            existingLines.push({
+                                name: 'Adjustment',
+                                description: 'Shopify price alignment',
+                                quantity: 1,
+                                rate: Math.abs(delta),
+                                discount: delta < 0 ? Math.abs(delta) : 0,
+                                // A price correction is not a supply. Omitting these
+                                // let the line inherit the document's 5% and add tax
+                                // on top of a figure that was already tax-inclusive.
+                                gst_rate: 0,
+                                cgst_rate: 0,
+                                sgst_rate: 0,
+                                igst_rate: 0
+                            });
+                            await zohoService.updateInvoice(zohoInvoice.invoice_id, { line_items: existingLines });
+                            transformations.price_validation = { delta: 0, auto_fixed: true, original_delta: delta };
+                            console.log(`✅ Zoho sync #${orderId}: price auto-fixed (adjustment ₹${Math.abs(delta).toFixed(2)})`);
+                        } catch (fixErr) {
+                            console.warn(`⚠️ Zoho sync #${orderId}: auto-fix failed (${fixErr.message}) — flagged for review`);
+                            transformations.price_validation = {
+                                zoho_net: zohoNet, shopify_net: shopifyNet,
+                                delta: Math.abs(delta), flagged: true, auto_fix_failed: fixErr.message
+                            };
+                        }
                     }
                 } else {
                     transformations.price_validation = { delta: Math.abs(delta), flagged: false };
@@ -307,6 +361,8 @@ async function syncOrderToZoho(shopifyOrder, { repairMissingInvoice = false } = 
             }
         } catch (valErr) {
             console.warn(`⚠️ Zoho sync #${orderId}: price validation skipped (${valErr.message})`);
+        } else if (isFullCoupon) {
+            transformations.price_validation = { skipped: true, reason: 'full_coupon_order_billed_at_list_price' };
         }
 
         // Step 4.5: Mark sent — activates stock deduction and allows payments
@@ -319,8 +375,10 @@ async function syncOrderToZoho(shopifyOrder, { repairMissingInvoice = false } = 
         // Step 4.6: Prepaid orders — record payment immediately so the invoice
         // shows as "Paid" in Zoho. COD orders are handled later by the shipment
         // hook when the carrier confirms delivery + COD collection.
+        // Full-coupon orders are also settled here: the coupon represents credit
+        // already given for a return, so the invoice is paid in full immediately.
         const financialStatus = (shopifyOrder.financial_status || '').toLowerCase();
-        if (financialStatus === 'paid' || financialStatus === 'partially_paid') {
+        if (financialStatus === 'paid' || financialStatus === 'partially_paid' || isFullCoupon) {
             try {
                 const existingPayments = await zohoService.getPayments(zohoInvoice.invoice_id);
                 if (existingPayments.length === 0) {
@@ -336,9 +394,11 @@ async function syncOrderToZoho(shopifyOrder, { repairMissingInvoice = false } = 
                         );
                         // Override payment mode to match the actual gateway
                         paymentPayload.payment_mode = 'online';
-                        paymentPayload.description = `Prepaid Payment — ${((shopifyOrder.payment_gateway_names || []).join('/') || 'online')}`;
+                        paymentPayload.description = isFullCoupon
+                            ? `Return Coupon Settlement — ${(shopifyOrder.discount_codes || [])[0]?.code || 'coupon'}`
+                            : `Prepaid Payment — ${((shopifyOrder.payment_gateway_names || []).join('/') || 'online')}`;
                         const payment = await zohoService.recordPayment(paymentPayload);
-                        console.log(`✅ Zoho sync #${orderId}: prepaid payment recorded ${payment?.payment_id || ''} (₹${paidAmount})`);
+                        console.log(`✅ Zoho sync #${orderId}: ${isFullCoupon ? 'coupon settlement' : 'prepaid payment'} recorded ${payment?.payment_id || ''} (₹${paidAmount})`);
                     }
                 }
             } catch (payErr) {

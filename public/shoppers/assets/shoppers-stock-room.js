@@ -294,6 +294,7 @@
         if (direction === 'pull') {
             if (f === 'diff') rows = rows.filter(r => swActionable('pull', r.action));
             else if (f === 'adds') rows = rows.filter(r => r.action === 'add');
+            else if (f === 'dups') rows = rows.filter(r => r.action === 'blocked_duplicate');
             else if (f === 'down') rows = rows.filter(r => r.action === 'update' && r.delta < 0);
             else if (f === 'hubonly') rows = side.plan.hubOnly || [];
         } else {
@@ -321,7 +322,7 @@
             const res = await apiFetchFull(`${SW_API}/pull/apply`, { method: 'POST', body: JSON.stringify({ rows, mode: SW.pull.mode }) });
             if (!res.ok || !res.json?.success) throw new Error(res.json?.error || `HTTP ${res.status}`);
             const d = res.json;
-            SW.lastResult = { kind: 'ok', html: `Pulled ${d.added} new · ${d.updated} updated · ${num(d.unitsDelta)} units net${d.failures?.length ? ` · ${d.failures.length} failed` : ''}` };
+            SW.lastResult = { kind: 'ok', html: `Pulled ${d.added} new · ${d.updated} updated · ${num(d.unitsDelta)} units net${d.blocked_duplicates ? ` · ${d.blocked_duplicates} skipped as duplicate rows of SKUs already in the hub` : ''}${d.failures?.length ? ` · ${d.failures.length} failed` : ''}` };
             SR.loaded = false;
             await loadInventory(true);
             await loadAdjustments();
@@ -462,6 +463,7 @@
         const map = {
             add: ['healthy', 'NEW'], fill: ['info', 'FILL'], update: ['attention', 'CHANGE'],
             equal: ['', 'EQUAL'], out_of_scope: ['', 'SKIP'], hub_only: ['attention', 'HUB ONLY'],
+            blocked_duplicate: ['critical', 'DUPLICATE ROW'],
             increase: ['healthy', 'INCREASE'], decrease: ['critical', 'DECREASE'],
             no_match: ['critical', 'NO SHOPIFY MATCH'], no_inv_item: ['attention', 'UNTRACKED'],
         };
@@ -495,7 +497,7 @@
         const impact = isPull ? null : swPushImpact('push');
 
         const chips = isPull
-            ? [['diff', 'Differences'], ['adds', 'New in Shopify'], ['down', 'Decreases'], ['hubonly', 'Hub only'], ['all', 'All']]
+            ? [['diff', 'Differences'], ['adds', 'New in Shopify'], ['dups', 'Duplicate rows'], ['down', 'Decreases'], ['hubonly', 'Hub only'], ['all', 'All']]
             : [['diff', 'Differences'], ['up', 'Increases'], ['down', 'Decreases'], ['unmatched', 'Unmatched'], ['all', 'All']];
 
         body.innerHTML = `
@@ -751,12 +753,34 @@
     }
 
     /* ── bulk inventory-in ── */
+    // manual_inventory keys rows by sku_key, and the key comes from whatever Shopify
+    // called the product — so a "- Copy" product or a renamed handle leaves two rows
+    // for one shirt. This is the same normalization the server-side guard uses
+    // (src/services/inventoryDupGuard.js): punctuation, case and spacing dropped.
+    function srNameSizeKey(name, size) {
+        return `${String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, '')}|${String(size || '').toUpperCase().replace(/[^A-Z0-9]+/g, '')}`;
+    }
+
+    // Newest write wins, quantity only as a tiebreak: the stale twin keeps the number
+    // the last report import left on it, so the biggest stock is rarely the real one.
+    function srLiveRow(rows) {
+        return rows.slice().sort((a, b) => ((Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0))
+            || ((Number(b.quantity) || 0) - (Number(a.quantity) || 0)))[0];
+    }
+
     function addToBulk(skuKey) {
         const item = stockRow(skuKey);
         if (!item) return;
         const existing = SR.bulkItems.find(b => b.sku_key === skuKey);
-        if (existing) { existing.qty += 1; }
-        else { SR.bulkItems.push({ sku_key: item.sku_key, product_name: item.product_name, size: item.size, category: item.category, qty: 1 }); }
+        if (existing) { existing.qty += 1; renderBulkModal(true); return; }
+        // One line per shirt: the same product+size already in the cart under another
+        // row's key would have the same units counted twice.
+        const clash = SR.bulkItems.find(b => srNameSizeKey(b.product_name, b.size) === srNameSizeKey(item.product_name, item.size));
+        if (clash) {
+            showToast(`${item.product_name} ${item.size} is already listed as ${clash.sku_key}. This SKU is a duplicate row of the same shirt — merge them before using both.`, 'error');
+            return;
+        }
+        SR.bulkItems.push({ sku_key: item.sku_key, product_name: item.product_name, size: item.size, category: item.category, qty: 1 });
         renderBulkModal(true);
     }
 
@@ -1004,14 +1028,34 @@
         const matches = (SR.allInventory || []).filter(i =>
             !SR.bulkItems.find(b => b.sku_key === i.sku_key) &&
             (i.product_name.toLowerCase().includes(q) || i.sku_key.toLowerCase().includes(q) || i.size.toLowerCase().includes(q))
-        ).slice(0, 15);
-        container.innerHTML = matches.length === 0
+        );
+        // Collapse duplicate rows before listing: one line per product+size, aimed at the
+        // row that is still being written, showing the stock across every row so the
+        // operator is never asked to choose between two numbers for the same shirt.
+        const groups = new Map();
+        for (const i of matches) {
+            const k = srNameSizeKey(i.product_name, i.size);
+            if (!groups.has(k)) groups.set(k, []);
+            groups.get(k).push(i);
+        }
+        const picks = [...groups.values()]
+            .map(rows => ({ row: srLiveRow(rows), rows }))
+            .sort((a, b) => String(a.row.product_name).localeCompare(String(b.row.product_name))
+                || String(a.row.size).localeCompare(String(b.row.size)))
+            .slice(0, 15);
+        container.innerHTML = picks.length === 0
             ? '<div class="sr-search-empty">No matching SKUs found</div>'
-            : matches.map(i => `<div class="sr-search-result" data-sr="bulk-add" data-sku="${esc(i.sku_key)}">
-                <span class="sr-search-name">${esc(i.product_name)}</span>
-                <span class="sr-search-size">${esc(i.size)}</span>
-                <span class="sr-search-stock ${i.quantity <= i.reorder_level ? 'sr-reorder' : ''}">${num(i.quantity)} in stock</span>
-            </div>`).join('');
+            : picks.map(({ row: i, rows }) => {
+                const dup = rows.length > 1;
+                const total = rows.reduce((s, r) => s + (Number(r.quantity) || 0), 0);
+                const detail = rows.map(r => `${r.sku_key}: ${num(r.quantity)}u`).join('\n');
+                return `<div class="sr-search-result" data-sr="bulk-add" data-sku="${esc(i.sku_key)}">
+                    <span class="sr-search-name">${esc(i.product_name)}</span>
+                    <span class="sr-search-size">${esc(i.size)}</span>
+                    ${dup ? `<span class="sr-search-dup" title="${rows.length} rows hold this product + size\n${esc(detail)}\nWrites go to ${esc(i.sku_key)}">⚠ ${rows.length} rows</span>` : ''}
+                    <span class="sr-search-stock ${total <= (i.reorder_level || 0) ? 'sr-reorder' : ''}">${num(total)} in stock</span>
+                </div>`;
+            }).join('');
     }
 
     async function confirmBulkIn() {
@@ -1033,7 +1077,8 @@
                 })
             });
             if (result.success) {
-                showToast(`${isOut ? 'Bulk-out' : 'Bulk-in'} complete: ${result.processed} SKU(s), ${totalQty} units ${isOut ? 'removed' : 'added'}`, 'success');
+                const redirects = Array.isArray(result.redirected) ? result.redirected : [];
+                showToast(`${isOut ? 'Bulk-out' : 'Bulk-in'} complete: ${result.processed} SKU(s), ${totalQty} units ${isOut ? 'removed' : 'added'}${redirects.length ? ` · ${redirects.length} landed on the live row instead of a duplicate` : ''}`, 'success');
                 closeBulkModal();
                 SR.loaded = false;
                 await loadInventory(true);

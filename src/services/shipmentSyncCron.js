@@ -16,12 +16,18 @@ class ShipmentSyncCron {
         // active rows for ~10.7 h. Raising it to 200 would halve that latency
         // again but double the carrier calls spent on settled returns (only
         // ~22 of the ~270 are under a week old), so 100 is the balance point.
+        //
+        // staleLimit drains the FROZEN backlog: RTO rows created more than 30
+        // days ago, which no sweep used to look at again. 40 per cycle is
+        // ~1,900 carrier reads a day — the backlog of ~3,100 rows clears in
+        // about a day and a half, then the pass only costs what new stale rows
+        // are worth.
         cron.schedule('*/30 * * * *', async () => {
             console.log('🚚 Running Shipment Status Sync...');
             try {
-                const result = await shipmentSyncService.syncActiveShipments({ limit: 100, rtoLimit: 100 });
+                const result = await shipmentSyncService.syncActiveShipments({ limit: 100, rtoLimit: 100, staleLimit: 40 });
                 if (!result.skipped) {
-                    console.log(`✅ Shipment sync done: ${result.checked} checked (${result.activeChecked} active + ${result.rtoChecked} RTO recheck), ${result.updated} updated`);
+                    console.log(`✅ Shipment sync done: ${result.checked} checked (${result.activeChecked} active + ${result.rtoChecked} RTO recheck + ${result.staleChecked} stale audit), ${result.updated} updated`);
                 }
 
                 // Log memory usage for monitoring

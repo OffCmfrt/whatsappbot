@@ -64,6 +64,29 @@ router.post('/send-notification', validateInternalToken, async (req, res) => {
                 const result = await whatsappService.sendTemplate(formattedPhone, templatePayload);
                 
                 console.log(`📤 [${requestId}] WhatsApp template sent to ${formattedPhone}`);
+
+                // Link the coupon to the credit-note row so the reconciliation
+                // script can join it to the new order that redeems it.
+                // Fire-and-forget: the WhatsApp result is already sent and must
+                // not depend on the DB write. Silently no-ops when the column
+                // does not exist yet (pre-migration) or when the row is absent
+                // (credit note was never created for this order).
+                // coupon_code IS NULL guard: once linked the code never changes,
+                // so re-delivered events for the same return are safe.
+                const _orderNum = String(templateData.orderNumber || '').replace(/^#/, '');
+                const _couponCode = templateData.discountCode || templateData.code || '';
+                const _couponVal = (templateData.valueType === 'fixed_amount')
+                    ? (parseFloat(templateData.value) || null) : null;
+                if (_orderNum && _couponCode) {
+                    dbAdapter.run(
+                        `UPDATE zoho_returns
+                         SET coupon_code = ?, coupon_value = COALESCE(?, coupon_value), updated_at = NOW()
+                         WHERE REGEXP_REPLACE(shopify_order_id, '^#', '') = ?
+                           AND coupon_code IS NULL`,
+                        [_couponCode, _couponVal, _orderNum]
+                    ).catch(e => console.warn(`[${requestId}] coupon link skipped:`, e.message));
+                }
+
                 res.json({ 
                     success: true, 
                     messageId: result.messages?.[0]?.id

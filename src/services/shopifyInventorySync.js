@@ -15,6 +15,12 @@
 
 'use strict';
 
+// Name+size twin detection, shared with the hub's other write paths: a Shopify
+// "- Copy" product or a renamed handle produces a new sku_key for a shirt the
+// hub already tracks, and matching on the key alone turns that into two rows of
+// stock for one garment.
+const { buildTwinIndex, findTwin } = require('./inventoryDupGuard');
+
 // Only one push-family job may run at a time — parallel bulk runs stampeded
 // carrier/Zoho APIs before; the limiter serializes anyway, so nothing is lost.
 const MAX_JOBS_KEPT = 30;
@@ -109,6 +115,7 @@ function matchHubRow(index, hubRow) {
 function buildPullPlan(catalog, hubRows, opts = {}) {
     const mode = opts.mode || 'match';
     const index = indexCatalog(catalog);
+    const twinIndex = buildTwinIndex(hubRows);
     const rows = [];
     // Pass 1 — resolve every hub row to a catalog variant first (exact key,
     // then variant-SKU fallback), so a via-SKU match can never also emit an
@@ -137,6 +144,21 @@ function buildPullPlan(catalog, hubRows, opts = {}) {
         };
         const m = matchByCatalogKey.get(skuKey);
         if (!m) {
+            // A key miss is not a new product. If a hub row already tracks this exact
+            // name+size under a different key, importing the catalog key would split
+            // one garment across two rows — block it and point at the row instead.
+            const twin = findTwin(twinIndex, base.product_name, base.size);
+            if (twin) {
+                rows.push({
+                    ...base,
+                    hub_qty: Number(twin.row.quantity) || 0,
+                    delta: null,
+                    action: 'blocked_duplicate',
+                    existing_sku_key: twin.row.sku_key,
+                    duplicate_rows: twin.all.map(r => r.sku_key),
+                });
+                continue;
+            }
             rows.push({ ...base, hub_qty: null, delta: null, action: 'add' });
             continue;
         }
@@ -166,7 +188,7 @@ function buildPullPlan(catalog, hubRows, opts = {}) {
             category: hub.category, hub_qty: Number(hub.quantity) || 0, action: 'hub_only',
         }));
 
-    const counts = { add: 0, fill: 0, update: 0, equal: 0, out_of_scope: 0, hub_only: hubOnly.length };
+    const counts = { add: 0, fill: 0, update: 0, equal: 0, out_of_scope: 0, blocked_duplicate: 0, hub_only: hubOnly.length };
     for (const r of rows) counts[r.action] = (counts[r.action] || 0) + 1;
     const diffRows = rows.filter(r => r.action === 'add' || r.action === 'fill' || r.action === 'update');
     return {
@@ -300,7 +322,7 @@ async function planAbsolutePush({ client, catalog, hubRows, selectedSkuKeys }) {
 // doesn't throw a duplicate-key error.
 async function applyPullPlan(db, selected, opts = {}) {
     const rows = (selected || []).filter(r => ['add', 'fill', 'update'].includes(r.action) && Number.isFinite(Number(r.shopify_qty)));
-    if (rows.length === 0) return { added: 0, updated: 0, skipped: 0, unitsDelta: 0, failures: [] };
+    if (rows.length === 0) return { added: 0, updated: 0, skipped: 0, unitsDelta: 0, failures: [], blocked_duplicates: 0, blocked: [] };
 
     const performedBy = opts.performedBy || 'admin';
     const reference = opts.reference || 'shopify_pull';
@@ -317,10 +339,30 @@ async function applyPullPlan(db, selected, opts = {}) {
     const adds = rows.filter(r => !existing.has(r.sku_key));
     const updates = rows.filter(r => existing.has(r.sku_key));
 
+    // Live twin re-check before inserting anything. A plan can be minutes old, and
+    // an add for a shirt the hub already tracks under another key is exactly how
+    // the duplicate rows were created — block it and point at the existing row.
+    const blocked = [];
+    let inserts = adds;
+    if (adds.length > 0) {
+        const hubRows = await db.query('SELECT sku_key, product_name, size, quantity, updated_at FROM manual_inventory');
+        const twinIndex = buildTwinIndex(hubRows);
+        inserts = adds.filter(r => {
+            const twin = findTwin(twinIndex, r.product_name, r.size, r.sku_key);
+            if (!twin) return true;
+            blocked.push({
+                sku_key: r.sku_key, product_name: r.product_name, size: r.size,
+                existing_sku_key: twin.row.sku_key, duplicate_rows: twin.all.map(x => x.sku_key),
+                reason: 'another row already tracks this product + size',
+            });
+            return false;
+        });
+    }
+
     // 1) inserts, chunked so the parameter list stays bounded
     const INSERT_CHUNK = 200;
-    for (let i = 0; i < adds.length; i += INSERT_CHUNK) {
-        const chunk = adds.slice(i, i + INSERT_CHUNK);
+    for (let i = 0; i < inserts.length; i += INSERT_CHUNK) {
+        const chunk = inserts.slice(i, i + INSERT_CHUNK);
         const values = [];
         const params = [];
         for (const r of chunk) {
@@ -356,7 +398,7 @@ async function applyPullPlan(db, selected, opts = {}) {
     const failedSet = new Set(failures.map(f => f.sku_key));
     const LOG_CHUNK = 200;
     const ledger = [
-        ...adds.filter(r => !failedSet.has(r.sku_key)).map(r => ({
+        ...inserts.filter(r => !failedSet.has(r.sku_key)).map(r => ({
             r, before: 0, after: Number(r.shopify_qty) })),
         ...updates.filter(r => !failedSet.has(r.sku_key)).map(r => ({
             r, before: existing.get(r.sku_key), after: Number(r.shopify_qty) })),
@@ -382,11 +424,13 @@ async function applyPullPlan(db, selected, opts = {}) {
 
     const unitsDelta = ledger.reduce((s, { before, after }) => s + (after - before), 0);
     return {
-        added: adds.filter(r => !failedSet.has(r.sku_key)).length,
+        added: inserts.filter(r => !failedSet.has(r.sku_key)).length,
         updated: updates.filter(r => !failedSet.has(r.sku_key)).length,
         skipped: rows.length - ledger.length,
         unitsDelta,
         failures,
+        blocked_duplicates: blocked.length,
+        blocked,
     };
 }
 

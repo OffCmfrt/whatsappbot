@@ -40,7 +40,7 @@ const PER_CALL_DELAY_MS = 300;
 // process runs under a 512 MB RSS ceiling with a watchdog, so per-cycle row
 // size is a real constraint, not a micro-optimisation.
 const SYNC_COLUMNS = `id, order_id, awb, carrier, carrier_shipment_id, carrier_order_id,
-                      courier_name, status, payment_mode, cod_amount`;
+                      courier_name, status, payment_mode, cod_amount, created_at`;
 
 // Carriers emit transient RTO scans (an NDR that is later re-attempted, a
 // stale "RTO Initiated" that reverses when the parcel resumes moving). Once
@@ -57,7 +57,28 @@ const SYNC_COLUMNS = `id, order_id, awb, carrier, carrier_shipment_id, carrier_o
 // RTO rows inside the window) and was starving genuine in-transit parcels of
 // LIMIT slots, roughly doubling rotation time for the whole pipeline.
 const RTO_RECHECK_DAYS = 30;
-const RTO_RECHECK_STATUSES = ['rto', 'rto_initiated'];
+// 'untrackable' belongs here too: a parcel the carrier wrote off can be found
+// again, and resolveTransition only revives it if some pass still polls it.
+const RTO_RECHECK_STATUSES = ['rto', 'rto_initiated', 'untrackable'];
+
+// Frozen-backlog audit. Everything older than RTO_RECHECK_DAYS used to be
+// invisible to every sweep, so rows kept whatever classification they were
+// given months ago (live check: 3,180 of 5,627 RTO-section rows, of which 31/37
+// Shiprocket ones the carrier now reports as RTO Delivered). A separate small
+// budget drains that backlog without touching the in-window set, and stops at
+// STALE_AUDIT_DAYS because a waybill the carrier has purged cannot teach us
+// anything new however often it is polled.
+const STALE_AUDIT_DAYS = 180;
+const STALE_AUDIT_STATUSES = ['rto', 'rto_initiated', 'untrackable'];
+
+// "The carrier has no record of this waybill" only proves an untraceable parcel
+// while the shipment is still young: carriers age records out. Measured against
+// Delhivery for rows sitting in the RTO section — 0/8 empty at 30-45 days, 3/8
+// at 45-60, 5/8 at 60-90, 8/8 past 120 days. So absence flips a row to
+// untrackable only inside this age band, and never on a single call.
+const NO_RECORD_UNTRACKABLE_MIN_DAYS = 7;
+const NO_RECORD_UNTRACKABLE_MAX_DAYS = 45;
+const NO_RECORD_RETRY_DELAY_MS = 1500;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -142,6 +163,11 @@ function mapCarrierStatus(rawStatus, statusType = null) {
         }
     }
 
+    // Delhivery StatusType 'RT'/'RTO' means the parcel is coming back, always —
+    // it outranks the status WORD, so it has to be read before any table that is
+    // keyed on that word (see the B2B lookup below).
+    const stIsRto = (st === 'RT' || st === 'RTO');
+
     // Handle Delhivery B2B API statuses (from API docs)
     const upper = s.toUpperCase();
     const delhiveryB2BStatuses = {
@@ -161,7 +187,12 @@ function mapCarrierStatus(rawStatus, statusType = null) {
         'LOST': 'untrackable',        // parcel lost in the network
         'UNTRACEABLE': 'untrackable'  // carrier has no further trace of it
     };
-    if (delhiveryB2BStatuses[upper]) {
+    // The table is keyed on the status WORD, and Delhivery reports a completed
+    // return (DTO) as Status "Delivered" with StatusType "RT"/"RTO". Returning
+    // 'delivered' there would score a failed shipment as a successful delivery,
+    // which the DTO-is-a-failure rule forbids — so the code wins whenever it says
+    // the shipment is returning, and the RTO branch below sub-classifies it.
+    if (delhiveryB2BStatuses[upper] && !stIsRto) {
         return delhiveryB2BStatuses[upper];
     }
 
@@ -184,14 +215,11 @@ function mapCarrierStatus(rawStatus, statusType = null) {
     // pickup, not a forward RTO). We detect those by the combination of
     // 'return' + a transit/pickup keyword and exclude them.
     //
-    // Delhivery StatusType 'RT'/'RTO' means RTO always (DTO is also a failure case)
+    // Delhivery StatusType 'RT'/'RTO' = RTO always (DTO is also a failure case)
 
     const inTransitReturn = s.includes('return') &&
         (s.includes('in transit') || s.includes('in-transit') ||
          s.includes('pickup') || s.includes('dto'));
-
-    // StatusType RT/RTO = RTO always (DTO is also a failure case, not success)
-    const stIsRto = (st === 'RT' || st === 'RTO');
 
     // More specific RTO detection: check for 'rto' as a word or in specific phrases,
     // not as a substring (to avoid false positives)
@@ -215,12 +243,24 @@ function mapCarrierStatus(rawStatus, statusType = null) {
         hasRtoWord;
     
     if (isRto) {
-        // Sub-classify RTO into more specific statuses
-        if (s.includes('delivered') || s.includes('dto') || s.includes('received_at_return_center')) {
+        // Sub-classify RTO into more specific statuses.
+        //
+        // Delhivery's packages API reports a COMPLETED return as Status "RTO"
+        // with StatusType "DL" — the bare word never says delivered, so these
+        // piled up in the generic bucket while the hub's "RTO Delivered" pill sat
+        // far below the truth (verified live: 11/22 sampled Delhivery rows, newest
+        // scan "RETURN Accepted"). The code only settles a return that the RTO
+        // detection above already established, and it is consulted LAST, so an
+        // explicit in-progress word in the text still wins. Nothing here can
+        // promote a parcel to 'delivered' — DTO stays a failure.
+        if (s.includes('delivered') || s.includes('dto') ||
+            s.includes('received_at_return_center')) {
             return 'rto_delivered'; // RTO parcel delivered back to origin
         } else if (s.includes('initiated') || s.includes('marked') || s.includes('acknowledged') || 
                    s.includes('lock') || s.includes('ofd') || s.includes('ndr')) {
             return 'rto_initiated'; // RTO just initiated/acknowledged
+        } else if (st === 'DL') {
+            return 'rto_delivered'; // Delhivery: status word carried no stage, code says the return landed
         }
         return 'rto'; // Generic RTO
     }
@@ -270,6 +310,42 @@ function mapCarrierStatus(rawStatus, statusType = null) {
         s.includes('disposed') || s.includes('qc failed') || s.includes('not picked')) return 'failed';
 
     return null;
+}
+
+function shipmentAgeDays(createdAt) {
+    const then = createdAt ? new Date(createdAt) : null;
+    if (!then || isNaN(then.getTime())) return null;
+    return Math.floor((Date.now() - then.getTime()) / 86400000);
+}
+
+/**
+ * Did the carrier positively tell us it cannot trace this waybill?
+ *
+ * Only adapters that distinguish an empty record from an unhappy API set
+ * `noRecord` (see delhiveryAdapter.track), so a throttle blip can never reach
+ * here. Even then the answer must be twice-confirmed and inside the age band
+ * where absence actually means something: a day-old label that has not
+ * propagated yet is not a lost parcel, and a two-year-old one only proves the
+ * carrier archived it. 'untrackable' releases the order's re-ship slot, so this
+ * gate is deliberately conservative.
+ *
+ * Shared by the cron sync and the backlog audit script so the two can never
+ * disagree about what a missing carrier record means.
+ */
+async function confirmsMissingParcel(shipment, result, adapter) {
+    if (!result || result.success || !result.noRecord || !adapter) return false;
+    const ageDays = shipmentAgeDays(shipment.created_at);
+    if (ageDays === null) return false;
+    if (ageDays < NO_RECORD_UNTRACKABLE_MIN_DAYS || ageDays > NO_RECORD_UNTRACKABLE_MAX_DAYS) return false;
+
+    await sleep(NO_RECORD_RETRY_DELAY_MS);
+    let recheck = null;
+    try {
+        recheck = await adapter.track(shipment.awb);
+    } catch (e) {
+        return false;
+    }
+    return !!(recheck && recheck.success === false && recheck.noRecord);
 }
 
 /**
@@ -485,6 +561,16 @@ async function syncShipment(shipment, touchQueue = null) {
         }
     }
 
+    // The carrier positively has no trace of this waybill (not a throttle
+    // blip, not an empty scan list). Nothing else in the pipeline can say
+    // that, so without this branch the row keeps whatever status the old
+    // heuristic gave it — usually 'rto' — and never reaches the hub's
+    // Untrackable filter.
+    if (!mapped && await confirmsMissingParcel(shipment, result, adapter)) {
+        carrierStatus = `No carrier record for AWB ${shipment.awb}`;
+        mapped = 'untrackable';
+    }
+
     const newStatus = resolveTransition(shipment.status, mapped);
 
     // Always bump updated_at so unchanged shipments rotate to the back of the queue
@@ -532,11 +618,14 @@ async function touchShipments(ids) {
 /**
  * Poll the carrier for a batch of shipments and apply status updates.
  *
- * Two INDEPENDENT budgets, deliberately:
+ * Three INDEPENDENT budgets, deliberately:
  *  • the active pipeline rotates oldest-synced-first, exactly as before;
  *  • recoverable RTO rows (inside the self-heal window, bounded by immutable
  *    created_at) get their OWN LIMIT, so a large active backlog can never
- *    starve them.
+ *    starve them;
+ *  • RTO rows past that window get a small audit budget of their own, because
+ *    once they aged out nothing ever re-read them and the carrier's later
+ *    answer (return completed, parcel written off) never reached the hub.
  *
  * Why the split: when both shared one 100-row queue, the ~1,870 active rows
  * dominated it and the ~270 in-window RTO rows were only rechecked once per
@@ -550,7 +639,7 @@ async function touchShipments(ids) {
  * that did not change rotate to the back and a larger set than the budget
  * still gets full coverage over consecutive cycles (no starvation either way).
  */
-async function syncActiveShipments({ limit = 60, rtoLimit = null } = {}) {
+async function syncActiveShipments({ limit = 60, rtoLimit = null, staleLimit = null } = {}) {
     if (isRunning) return { skipped: true, reason: 'sync already in progress', checked: 0, updated: 0 };
     isRunning = true;
 
@@ -560,9 +649,15 @@ async function syncActiveShipments({ limit = 60, rtoLimit = null } = {}) {
         const rtoCap = rtoLimit === 0
             ? 0
             : Math.min(parseInt(rtoLimit) || activeCap, 400);
+        // Deliberately the smallest of the three budgets: these rows are not
+        // waiting on us to unblock anything, they are historical bookkeeping.
+        const staleCap = staleLimit === 0
+            ? 0
+            : Math.min(parseInt(staleLimit) || 40, 200);
 
         const activePlaceholders = ACTIVE_STATUSES.map(() => '?').join(', ');
         const rtoPlaceholders = RTO_RECHECK_STATUSES.map(() => '?').join(', ');
+        const stalePlaceholders = STALE_AUDIT_STATUSES.map(() => '?').join(', ');
 
         // One pass = fetch, poll, flush. Results are released between passes so
         // peak heap holds a single result set rather than both at once.
@@ -609,8 +704,25 @@ async function syncActiveShipments({ limit = 60, rtoLimit = null } = {}) {
             `, [...RTO_RECHECK_STATUSES, String(RTO_RECHECK_DAYS), rtoCap])
             : { checked: 0, updated: 0 };
 
-        const checked = active.checked + rto.checked;
-        const updated = active.updated + rto.updated;
+        // Frozen-backlog audit: rows past the self-heal window. Their carrier
+        // truth changed underneath them (a return that later completed, a
+        // parcel the courier now reports as lost) but nothing polled them
+        // again, so the hub kept showing them under whichever sub-pill the
+        // old rules picked.
+        const stale = staleCap > 0
+            ? await runPass(`
+                SELECT ${SYNC_COLUMNS} FROM shipments
+                WHERE awb IS NOT NULL AND awb <> ''
+                  AND status IN (${stalePlaceholders})
+                  AND created_at <= NOW() - (? || ' days')::interval
+                  AND created_at > NOW() - (? || ' days')::interval
+                ORDER BY updated_at ASC NULLS FIRST
+                LIMIT ?
+            `, [...STALE_AUDIT_STATUSES, String(RTO_RECHECK_DAYS), String(STALE_AUDIT_DAYS), staleCap])
+            : { checked: 0, updated: 0 };
+
+        const checked = active.checked + rto.checked + stale.checked;
+        const updated = active.updated + rto.updated + stale.updated;
 
         if (updated > 0 && caches && caches.shoppers) {
             caches.shoppers.clear();
@@ -619,9 +731,9 @@ async function syncActiveShipments({ limit = 60, rtoLimit = null } = {}) {
 
         lastRunAt = new Date();
         if (checked > 0) {
-            console.log(`🔄 Shipment status sync: checked ${checked} (${active.checked} active + ${rto.checked} RTO recheck), updated ${updated}`);
+            console.log(`🔄 Shipment status sync: checked ${checked} (${active.checked} active + ${rto.checked} RTO recheck + ${stale.checked} stale audit), updated ${updated}`);
         }
-        return { checked, activeChecked: active.checked, rtoChecked: rto.checked, updated };
+        return { checked, activeChecked: active.checked, rtoChecked: rto.checked, staleChecked: stale.checked, updated };
     } finally {
         isRunning = false;
     }
@@ -638,5 +750,11 @@ module.exports = {
     extractDeliveredAt,
     syncOrderRowStatus,
     applyTransitionSideEffects,
+    confirmsMissingParcel,
+    shipmentAgeDays,
+    NO_RECORD_UNTRACKABLE_MIN_DAYS,
+    NO_RECORD_UNTRACKABLE_MAX_DAYS,
+    RTO_RECHECK_DAYS,
+    STALE_AUDIT_DAYS,
     getLastRunAt
 };

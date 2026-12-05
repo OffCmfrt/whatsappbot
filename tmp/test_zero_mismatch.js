@@ -26,8 +26,18 @@ function shopifyNet(order) {
 }
 
 function zohoNetFromPayload(invoice) {
+    // Books' own arithmetic on an is_inclusive_tax line: it lifts the GST out of
+    // the inclusive rate, subtracts the discount from THAT base, then re-applies
+    // the tax. Summing rate*qty - discount instead reproduces the Shopify net by
+    // construction and hides the shortfall entirely — which is precisely how the
+    // old Step 4.2 check reported delta 0 on an invoice that was ₹3.25 short.
     return round2((invoice.line_items || []).reduce((s, li) => {
-        return s + (parseFloat(li.rate) || 0) * (parseInt(li.quantity) || 1) - (parseFloat(li.discount) || 0);
+        const pct = round2((parseFloat(li.cgst_rate) || 0) + (parseFloat(li.sgst_rate) || 0)
+            + (parseFloat(li.igst_rate) || 0)) || (parseFloat(li.gst_rate) || 0);
+        const f = 1 + pct / 100;
+        const taxable = round2((parseFloat(li.rate) || 0) * (parseInt(li.quantity) || 1) / f);
+        const base = round2(taxable - (parseFloat(li.discount) || 0));
+        return s + round2(base * f);
     }, 0));
 }
 
