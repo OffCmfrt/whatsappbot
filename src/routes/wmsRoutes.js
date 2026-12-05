@@ -53,6 +53,14 @@ const transfersDb = require('../services/wms/transfers-db');
 const receivingDb = require('../services/wms/receiving-db');
 const planningDb = require('../services/wms/planning-db');
 const auditDb = require('../services/wms/audit-db');
+const packingDb = require('../services/wms/packing-db');
+const videosDb = require('../services/wms/videos-db');
+const exceptionsDb = require('../services/wms/exceptions-db');
+const usersDb = require('../services/wms/users-db');
+const performanceDb = require('../services/wms/performance-db');
+const integrationsSvc = require('../services/wms/integrations');
+const videoStorage = require('../services/wms/videoStorage');
+const bcrypt = require('bcryptjs');
 
 const API_VERSION = 'wms-phase1';
 
@@ -80,6 +88,24 @@ function createRouter(overrides = {}) {
         receivingDb,
         planningDb,
         auditDb,
+        packingDb,
+        videosDb,
+        exceptionsDb,
+        usersDb,
+        performanceDb,
+        integrationsSvc,
+        videoStorage,
+        // Four-eyes step-up reuses the operator's existing WMS approval secret.
+        // approval_pin_hash (provisioned in add_wms_ledger.sql) is the dedicated
+        // step-up credential; password_hash (the SAME bcrypt credential the Hub login
+        // checks in apiRoutes.js) is the fallback. No second credential store is
+        // created. Tests inject a fake so they never need a real hash.
+        verifySupervisor: async (operatorRow, secret) => {
+            const hash = (operatorRow && (operatorRow.approval_pin_hash || operatorRow.password_hash));
+            if (!hash) return false;
+            try { return await bcrypt.compare(String(secret || ''), hash); }
+            catch (_e) { return false; }
+        },
         isMissingTable: wmsDb.isMissingTable
     }, overrides);
 
@@ -1051,6 +1077,207 @@ function createRouter(overrides = {}) {
 
     router.get('/shadow/reservations', wmsCan('reports.view'), asyncRoute(async (req, res) => {
         res.json({ success: true, ...(await deps.reconcile.reconcileReservations(deps.pool, { staleHours: req.query.staleHours })) });
+    }));
+
+    // ══════════════════════════════════════════════════════════════════════
+    // PHASE 6 — PACKING, VIDEO, EXCEPTIONS, ROLES, INTEGRATIONS (§9, §10, §13)
+    // ══════════════════════════════════════════════════════════════════════
+    // Reads work in shadow mode. Every route that MOVES STOCK (start/complete/
+    // abort, exception Abort) is gated with { ledger: true } so a disabled
+    // wms_ledger_enabled flag answers 503 and no production stock can be written
+    // through Phase 6 while the flags are off. Scan/ack/poll touch only the
+    // session bookkeeping, so they need pack.orders but not the ledger gate.
+
+    // ── packing stations (§9.3) ────────────────────────────────────────────
+    router.post('/stations', wmsCan('locations.edit'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        const result = await deps.packingDb.openStation(deps.pool, {
+            code: b.code, name: b.name, packingLocationCode: b.packingLocationCode,
+            device: b.device, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.station.open', String(b.code || ''));
+        res.status(201).json({ success: true, ...result });
+    }));
+
+    router.get('/stations', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
+        const items = await deps.packingDb.listStations(deps.pool, { includeInactive: req.query.includeInactive === 'true' });
+        res.json({ success: true, items });
+    }));
+
+    // ── the packing session (§9.2, §9.4, §9.5) ─────────────────────────────
+    router.post('/packing/start', wmsCan('pack.orders', { ledger: true }), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        const result = await deps.packingDb.startSession(deps.pool, {
+            orderRef: b.orderRef, stationCode: b.stationCode, actor: req.wms.username, idempotencyKey: idemKey(req)
+        });
+        deps.logOperatorActivity(req, 'wms.packing.session.start', String(b.orderRef || ''));
+        res.json({ success: true, ...result });
+    }));
+
+    router.post('/packing/scan', wmsCan('pack.orders'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        const result = await deps.packingDb.recordScan(deps.pool, {
+            sessionId: b.sessionId, barcodeValue: b.barcodeValue, offsetMs: b.offsetMs,
+            actor: req.wms.username, idempotencyKey: idemKey(req)
+        });
+        res.json({ success: true, scan: result });
+    }));
+
+    router.post('/packing/ack', wmsCan('pack.orders'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        res.json({ success: true, ...(await deps.packingDb.acknowledgeScan(deps.pool, { sessionId: b.sessionId, actor: req.wms.username })) });
+    }));
+
+    router.post('/packing/poll', wmsCan('pack.orders'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        res.json({ success: true, ...(await deps.packingDb.pollStation(deps.pool, { stationId: b.stationId, stationCode: b.stationCode, actor: req.wms.username })) });
+    }));
+
+    router.post('/packing/complete', wmsCan('pack.orders', { ledger: true }), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        const result = await deps.packingDb.completeSession(deps.pool, { sessionId: b.sessionId, actor: req.wms.username });
+        deps.logOperatorActivity(req, 'wms.packing.session.complete', String(b.sessionId || ''));
+        res.json({ success: true, ...result });
+    }));
+
+    router.post('/packing/abort', wmsCan('pack.orders', { ledger: true }), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        const result = await deps.packingDb.abortSession(deps.pool, { sessionId: b.sessionId, reason: b.reason, actor: req.wms.username });
+        deps.logOperatorActivity(req, 'wms.packing.session.abort', String(b.sessionId || ''));
+        res.json({ success: true, ...result });
+    }));
+
+    router.get('/packing/sessions', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, items: await deps.packingDb.listOpenSessions(deps.pool, { limit: req.query.limit }) });
+    }));
+
+    router.get('/packing/session/:id', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...(await deps.packingDb.getSession(deps.pool, req.params.id)) });
+    }));
+
+    // ── packing video (§10). Bytes go browser → R2; only URLs/hashes pass here.
+    router.post('/videos/start', wmsCan('pack.orders'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        res.json({ success: true, ...(await deps.videosDb.startVideo(deps.pool, {
+            orderRef: b.orderRef, sessionId: b.sessionId, stationId: b.stationId, actor: req.wms.username,
+            codec: b.codec, width: b.width, height: b.height, bitRateKbps: b.bitRateKbps, partDurationMs: b.partDurationMs
+        })) });
+    }));
+
+    router.post('/videos/part/presign', wmsCan('pack.orders'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        const found = await deps.videosDb.getVideo(deps.pool, { orderRef: b.orderRef });
+        const signed = deps.videoStorage.presignPart({
+            orderRef: found.video.orderRef, videoId: found.video.id, partNo: Number(b.partNo),
+            expiresSec: Math.min(Math.max(Number(b.expiresSec) || 900, 30), 3600)
+        });
+        res.json({ success: true, ...signed });
+    }));
+
+    router.post('/videos/part', wmsCan('pack.orders'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        res.json({ success: true, ...(await deps.videosDb.uploadPart(deps.pool, {
+            videoId: b.videoId, orderRef: b.orderRef, partNo: b.partNo, sha256: b.sha256,
+            etag: b.etag, sizeBytes: b.sizeBytes, offsetMs: b.offsetMs, actor: req.wms.username
+        })) });
+    }));
+
+    router.post('/videos/complete', wmsCan('pack.orders'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        res.json({ success: true, ...(await deps.videosDb.completeVideo(deps.pool, { videoId: b.videoId, orderRef: b.orderRef, parts: b.parts, actor: req.wms.username })) });
+    }));
+
+    router.post('/videos/fail', wmsCan('pack.orders'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        res.json({ success: true, ...(await deps.videosDb.failVideo(deps.pool, { videoId: b.videoId, orderRef: b.orderRef, reason: b.reason, actor: req.wms.username })) });
+    }));
+
+    router.post('/videos/delivered', wmsCan('pack.orders'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        res.json({ success: true, ...(await deps.videosDb.markDelivered(deps.pool, { orderRef: b.orderRef, deliveredAt: b.deliveredAt, actor: req.wms.username })) });
+    }));
+
+    router.get('/videos', wmsCan('video.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...(await deps.videosDb.listVideos(deps.pool, { search: req.query.search, status: req.query.status, limit: req.query.limit, cursor: req.query.cursor })) });
+    }));
+
+    router.get('/videos/:orderRef', wmsCan('video.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...(await deps.videosDb.getVideo(deps.pool, { orderRef: req.params.orderRef })) });
+    }));
+
+    // Every view/download is audited inside presignView (§10.3, §19).
+    router.post('/videos/view', wmsCan('video.view'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        res.json({ success: true, ...(await deps.videosDb.presignView(deps.pool, { orderRef: b.orderRef, kind: b.kind === 'download' ? 'download' : 'view', actor: req.wms.username, ip: clientIp(req) })) });
+    }));
+
+    router.post('/videos/legal-hold', wmsCan('video.view'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        res.json({ success: true, ...(await deps.videosDb.setLegalHold(deps.pool, { orderRef: b.orderRef, hold: b.hold === true, actor: req.wms.username, reason: b.reason })) });
+    }));
+
+    // ── exceptions and four-eyes (§9.6) ────────────────────────────────────
+    router.post('/exceptions', wmsCan('pack.orders'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        const result = await deps.exceptionsDb.raiseException(deps.pool, {
+            orderRef: b.orderRef, sessionId: b.sessionId, stationId: b.stationId, type: b.type, note: b.note, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.exception.raise', String(b.type || ''));
+        res.status(201).json({ success: true, ...result });
+    }));
+
+    router.get('/exceptions', wmsCan('pack.orders'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...(await deps.exceptionsDb.listExceptions(deps.pool, { status: req.query.status || 'Open', limit: req.query.limit, cursor: req.query.cursor })) });
+    }));
+
+    // Abort moves stock → ledger gated. The supervisor secret is verified against
+    // hub_operators.password_hash and never logged or stored.
+    router.post('/exceptions/:id/resolve', wmsCan('pack.supervise', { ledger: true }), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        const result = await deps.exceptionsDb.resolveException(deps.pool, {
+            exceptionId: req.params.id, resolution: b.resolution, note: b.note,
+            supervisorUsername: b.supervisorUsername, supervisorSecret: b.supervisorSecret,
+            verifySupervisor: deps.verifySupervisor, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.exception.resolve', `${req.params.id} ${b.resolution}`);
+        res.json({ success: true, ...result });
+    }));
+
+    // ── users and roles over hub_operators (§17). NO second login. ──────────
+    router.get('/users', wmsCan('users.manage'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...(await deps.usersDb.listOperators(deps.pool)) });
+    }));
+
+    router.post('/users/role', wmsCan('users.manage'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        const result = await deps.usersDb.setRole(deps.pool, { operatorId: b.operatorId, username: b.username, role: b.role, actor: req.wms.username });
+        deps.logOperatorActivity(req, 'wms.user.role', `${b.username || b.operatorId}=${b.role}`);
+        res.json({ success: true, ...result });
+    }));
+
+    router.post('/users/status', wmsCan('users.manage'), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        const result = await deps.usersDb.setStatus(deps.pool, { operatorId: b.operatorId, username: b.username, status: b.status, actor: req.wms.username });
+        deps.logOperatorActivity(req, 'wms.user.status', `${b.username || b.operatorId}=${b.status}`);
+        res.json({ success: true, ...result });
+    }));
+
+    router.get('/roles', wmsCan('users.manage'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...deps.usersDb.matrix() });
+    }));
+
+    // ── packer performance (§14 Insight). Read-only. ───────────────────────
+    router.get('/performance/packers', wmsCan('reports.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...(await deps.performanceDb.packerSummary(deps.pool, { from: req.query.from, to: req.query.to })) });
+    }));
+
+    router.get('/performance/scans', wmsCan('reports.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...(await deps.performanceDb.wrongScansFor(deps.pool, { username: req.query.username, limit: req.query.limit })) });
+    }));
+
+    // ── integrations: actual status, never a fake success (§14, §19) ────────
+    router.get('/integrations', wmsCan('config.edit'), asyncRoute(async (req, res) => {
+        res.json({ success: true, ...(await deps.integrationsSvc.integrationStatus(deps.pool)) });
     }));
 
     router.get(['/', '/health'], asyncRoute(async (req, res) => {
