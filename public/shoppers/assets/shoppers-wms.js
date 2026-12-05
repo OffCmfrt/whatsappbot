@@ -1689,9 +1689,18 @@
                     }).then(function (sha) {
                         var put = env.fetch || (typeof fetch === 'function' ? fetch : null);
                         // Bytes go straight to storage; this process never proxies them.
+                        // A failed PUT rejects on purpose so the caller marks the video
+                        // Failed — the part is never registered as uploaded.
                         var p = (signed.real === false || !put || !signed.url) ? Promise.resolve({ skipped: true }) : put(signed.url, { method: 'PUT', body: blob });
-                        return p.then(function () {
-                            return api('/videos/part', { method: 'POST', body: { orderRef: ctx.video.orderRef, partNo: partNo, sha256: sha, etag: null, sizeBytes: blob && blob.size, offsetMs: offsetMs } });
+                        return p.then(function (res) {
+                            // §10.1: the part number, SHA-256, storage ETag and size are
+                            // all that comes back. The ETag is what the assembled-object
+                            // manifest is sealed from, so read it when storage exposes it
+                            // (it must be listed in the bucket's ExposeHeaders) and send
+                            // null when it does not — never invent one.
+                            var etag = (res && res.headers && typeof res.headers.get === 'function')
+                                ? (res.headers.get('etag') || null) : null;
+                            return api('/videos/part', { method: 'POST', body: { orderRef: ctx.video.orderRef, partNo: partNo, sha256: sha, etag: etag, sizeBytes: blob && blob.size, offsetMs: offsetMs } });
                         });
                     });
                 }, function (err) {

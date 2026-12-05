@@ -92,6 +92,7 @@ function boot({ caps = [], routes = {}, env = {} } = {}) {
     const dom = makeDom(['wmsSidebar', 'wmsMain']);
     const calls = [];    // everything sent to the WMS API (i.e. through Render)
     const external = []; // everything sent straight to storage
+    let externalReply = { etag: null };
     const findRoute = (url) => {
         for (const key of Object.keys(routes)) if (url.includes(key)) return routes[key];
         return null;
@@ -104,6 +105,15 @@ function boot({ caps = [], routes = {}, env = {} } = {}) {
         const isApi = String(url).startsWith(Wms.BASE);
         (isApi ? calls : external).push({ url: String(url), method, body, headers: (init && init.headers) || {} });
         const hit = isApi ? findRoute(String(url)) : null;
+        if (!isApi) {
+            // A storage reply. Only an ETag the bucket actually exposed is readable,
+            // so the client cannot be tricked into inventing one.
+            return Promise.resolve({
+                ok: true, status: 200,
+                headers: { get: (k) => (String(k).toLowerCase() === 'etag' ? externalReply.etag : null) },
+                json: () => Promise.resolve({})
+            });
+        }
         if (hit && hit.__fail) {
             return Promise.resolve({
                 ok: false, status: hit.__fail.status || 409,
@@ -128,7 +138,7 @@ function boot({ caps = [], routes = {}, env = {} } = {}) {
         const host = dom.getElementById('wmsToastHost');
         return host ? host.children.map((t) => textOf(t)) : [];
     };
-    return { shell, dom, calls, external, apiPaths, lastBody, toasts, count: (needle) => calls.filter((c) => c.url.includes(needle)).length };
+    return { shell, dom, calls, external, apiPaths, lastBody, toasts, setExternalReply: (r) => { externalReply = Object.assign({ etag: null }, r || {}); }, count: (needle) => calls.filter((c) => c.url.includes(needle)).length };
 }
 function stopPoll(shell) {
     if (shell.state._poll && shell.state._poll.stop) shell.state._poll.stop();
@@ -487,6 +497,7 @@ function makeRecorderHarness(presign, videoStart, complete) {
 
 test('video bytes go browser → storage; only the hash and part number reach Render (§10.1)', async () => {
     const h = makeRecorderHarness({ backend: 'r2', real: true, url: 'https://r2.example.com/offcomfrt-packing/p/3/1.webm?X-Amz-Signature=abc123', method: 'PUT', expiresAt: new Date(Date.now() + 900000).toISOString() });
+    h.setExternalReply({ etag: '"b1946ac92492d2347c6235b4a2611484-1"' });
     try {
         h.shell.renderRoute('station');
         await flush();
@@ -503,6 +514,7 @@ test('video bytes go browser → storage; only the hash and part number reach Re
         const part = h.lastBody('/videos/part');
         assert.deepEqual(Object.keys(part).sort(), ['etag', 'offsetMs', 'orderRef', 'partNo', 'sha256', 'sizeBytes'], 'only metadata is posted back');
         assert.equal(part.sha256, 'ff'.repeat(32), 'the browser computed SHA-256 (§10.1 integrity)');
+        assert.equal(part.etag, '"b1946ac92492d2347c6235b4a2611484-1"', 'the storage ETag is forwarded, because that is what seals the manifest');
         assert.equal(part.offsetMs, 0, 'part 1 starts at the scan-marker zero point (§10.2)');
         assert.equal(part.sizeBytes, 4096);
         h.calls.forEach((c) => {
@@ -528,6 +540,7 @@ test('a mock storage backend is announced, never presented as a real upload (§1
         assert.match(textOf(h.dom.getElementById('wmsMain')), /MOCK — not a real upload/, 'the status line says MOCK out loud');
         assert.equal(h.external.length, 0, 'a mock URL is never fetched — no fake bytes are pushed anywhere');
         assert.equal(h.calls.filter((c) => /\/videos\/part(\?|$)/.test(c.url)).length, 1, 'the part is still registered so the workflow is testable end to end');
+        assert.equal(h.lastBody('/videos/part').etag, null, 'and with no storage reply no ETag is invented');
         // Sealing keeps the caveat in front of the operator.
         buttonNamed(h.dom.getElementById('wmsMain'), 'Finish video').fire('click');
         await flush();
