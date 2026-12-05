@@ -632,7 +632,21 @@ class DelhiveryAdapter extends BaseCarrier {
             if (response && response.success === false) return response;
 
             const shipmentData = response.data?.ShipmentData?.[0]?.Shipment;
-            if (!shipmentData) return this.fail('No tracking data found for this AWB', response.data);
+            if (!shipmentData) {
+                // Delhivery answers HTTP 200 with
+                // {"Success":false,"Error":"Data does not exists for provided Waybill(s)"}
+                // when it holds no record of the waybill at all (voided, expired or
+                // never activated). That is a deterministic carrier answer, unlike the
+                // identical wording Shiprocket produces while throttling, so flag it:
+                // the status sync has to tell "this parcel cannot be traced" apart
+                // from "the tracking API is unhappy right now".
+                const body = response.data || {};
+                const noRecord = body.Success === false &&
+                    /data does not exists|no such waybill/i.test(String(body.Error || ''));
+                const failed = this.fail('No tracking data found for this AWB', body);
+                if (noRecord) failed.noRecord = true;
+                return failed;
+            }
 
             const rawScans = shipmentData.Scans || [];
 

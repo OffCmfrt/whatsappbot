@@ -581,7 +581,36 @@ async function trackShipment(shipmentId) {
     if (!shipment.awb) return { error: 'Shipment has no AWB yet', status: 400 };
 
     const result = await adapter.track(shipment.awb);
-    if (!result.success) return { error: result.error, status: 502, raw: result.raw };
+    if (!result.success) {
+        // "The carrier has no record of this waybill" is an answer, not an API
+        // error. Apply the same twice-confirmed, age-bounded rule the background
+        // sync uses, so hitting "Refresh tracking" on a vanished parcel moves it
+        // to Untrackable instead of just failing with a 502. A plain throttle
+        // blip never carries the flag and still returns the error untouched.
+        const sync = require('./shipmentSyncService');
+        if (result.noRecord && await sync.confirmsMissingParcel(shipment, result, adapter)) {
+            const lostStatus = sync.resolveTransition(shipment.status, 'untrackable');
+            if (lostStatus) {
+                await dbAdapter.update('shipments', {
+                    status: lostStatus,
+                    updated_at: new Date().toISOString()
+                }, { id: shipment.id });
+                await sync.applyTransitionSideEffects(shipment, lostStatus, {
+                    carrierStatusText: `No carrier record for AWB ${shipment.awb}`
+                });
+                return {
+                    data: {
+                        currentStatus: `No carrier record for AWB ${shipment.awb}`,
+                        status: lostStatus,
+                        awb: shipment.awb,
+                        courierName: shipment.courier_name,
+                        carrier: shipment.carrier
+                    }
+                };
+            }
+        }
+        return { error: result.error, status: 502, raw: result.raw };
+    }
 
     // Opportunistic status sync from live tracking (same smart mapping +
     // forward-only transitions as the automatic background sync)
