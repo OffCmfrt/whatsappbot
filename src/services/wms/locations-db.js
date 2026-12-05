@@ -93,17 +93,14 @@ async function getLocation(dbPool, code) {
 }
 
 /**
- * Create one location. Validation comes from locations.js; the unique violation
- * on `code` (and on `barcode`) becomes a readable 409 rather than a 500.
- *
- * A re-create of an existing identical code is returned as `existing: true`
- * instead of an error, which makes an operator double-tap harmless.
+ * Validate + normalise an incoming location into the shape insertLocationTx
+ * writes. Throws a 422 on bad shape. Shared by the single-create and bulk-rack
+ * paths so validation cannot diverge between them.
  */
-async function createLocation(dbPool, input, { actor = 'system' } = {}) {
-    let validated;
+function validateForCreate(input) {
     try {
         // validateLocation throws plain Errors for bad shape — surface them as 422s.
-        validated = validateLocation({
+        return validateLocation({
             code: normalizeLocationCode(input.code),
             type: input.kind || input.type || 'Storage',
             status: input.status || 'Active',
@@ -114,28 +111,44 @@ async function createLocation(dbPool, input, { actor = 'system' } = {}) {
     } catch (err) {
         throw createWmsError('WMS_INVALID_LOCATION', err.message, 422);
     }
+}
 
-    return withTransaction(dbPool, async (client) => {
-        const clash = await client.query('SELECT id, code, kind, status FROM wms_locations WHERE code = $1', [validated.code]);
-        if (clash.rows && clash.rows.length) {
-            const row = clash.rows[0];
-            return { created: false, existing: true, location: { id: Number(row.id), code: row.code, kind: row.kind, status: row.status } };
-        }
+/**
+ * Insert one already-validated location on an EXISTING transaction client.
+ * Kept client-scoped (no BEGIN/COMMIT of its own) so a rack can share a single
+ * transaction with createRack and land all-or-none. A re-create of an existing
+ * identical code returns `existing: true` rather than an error, which makes an
+ * operator double-tap harmless.
+ */
+async function insertLocationTx(client, validated, actor) {
+    const clash = await client.query('SELECT id, code, kind, status FROM wms_locations WHERE code = $1', [validated.code]);
+    if (clash.rows && clash.rows.length) {
+        const row = clash.rows[0];
+        return { created: false, existing: true, location: { id: Number(row.id), code: row.code, kind: row.kind, status: row.status } };
+    }
 
-        const res = await client.query(
-            `INSERT INTO wms_locations (code, name, kind, rack, shelf, barcode, status)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             RETURNING id, code, name, kind, rack, shelf, barcode, status, created_at`,
-            [validated.code, validated.name, validated.type, validated.rack || null,
-                validated.shelf || null, validated.barcodeValue, validated.status]
-        );
-        await client.query(
-            `INSERT INTO wms_audit (actor, action, entity, entity_key, detail)
-             VALUES ($1, 'wms.location.create', 'location', $2, $3)`,
-            [String(actor).slice(0, 120), validated.code, `${validated.type} (${validated.status})`]
-        );
-        return { created: true, existing: false, location: toRow(res.rows[0]) };
-    }).catch((err) => {
+    const res = await client.query(
+        `INSERT INTO wms_locations (code, name, kind, rack, shelf, barcode, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id, code, name, kind, rack, shelf, barcode, status, created_at`,
+        [validated.code, validated.name, validated.type, validated.rack || null,
+            validated.shelf || null, validated.barcodeValue, validated.status]
+    );
+    await client.query(
+        `INSERT INTO wms_audit (actor, action, entity, entity_key, detail)
+         VALUES ($1, 'wms.location.create', 'location', $2, $3)`,
+        [String(actor).slice(0, 120), validated.code, `${validated.type} (${validated.status})`]
+    );
+    return { created: true, existing: false, location: toRow(res.rows[0]) };
+}
+
+/**
+ * Create one location. Validation comes from locations.js; the unique violation
+ * on `code` (and on `barcode`) becomes a readable 409 rather than a 500.
+ */
+async function createLocation(dbPool, input, { actor = 'system' } = {}) {
+    const validated = validateForCreate(input);
+    return withTransaction(dbPool, (client) => insertLocationTx(client, validated, actor)).catch((err) => {
         if (isUniqueViolation(err)) {
             throw createWmsError('WMS_DUPLICATE', `Barcode "${validated.barcodeValue}" is already in use.`, 409);
         }
@@ -144,8 +157,10 @@ async function createLocation(dbPool, input, { actor = 'system' } = {}) {
 }
 
 /**
- * Create a whole rack in one transaction. Partial success is worse than failure,
- * so every shelf lands or none does.
+ * Create a whole rack in ONE transaction. Partial success is worse than failure,
+ * so every shelf lands or none does — a mid-rack error rolls the whole rack back
+ * rather than leaving a truncated rack of bins behind. Existing codes are skipped
+ * (idempotent re-run), never counted as a failure.
  */
 async function createRack(dbPool, { rackNumber, shelfCount }, { actor = 'system' } = {}) {
     const { generateRack } = require('./locations');
@@ -155,16 +170,22 @@ async function createRack(dbPool, { rackNumber, shelfCount }, { actor = 'system'
     } catch (err) {
         throw createWmsError('WMS_INVALID_LOCATION', err.message, 422);
     }
-    const created = [];
-    const skipped = [];
-    for (const row of rows) {
-        // Sequential rather than bulk: the barcode UNIQUE constraint is per row and
-        // a rack is at most 99 shelves, so the cost is irrelevant and the audit is exact.
-        const outcome = await createLocation(dbPool, row, { actor });
-        if (outcome.created) created.push(outcome.location.code);
-        else skipped.push(outcome.location.code);
-    }
-    return { rack: `R${String(rackNumber).padStart(2, '0')}`, created, skipped };
+    return withTransaction(dbPool, async (client) => {
+        const created = [];
+        const skipped = [];
+        for (const row of rows) {
+            const outcome = await insertLocationTx(client, validateForCreate(row), actor);
+            if (outcome.created) created.push(outcome.location.code);
+            else skipped.push(outcome.location.code);
+        }
+        return { rack: `R${String(rackNumber).padStart(2, '0')}`, created, skipped };
+    }).catch((err) => {
+        if (err && err.code && String(err.code).startsWith('WMS_')) throw err;
+        if (isUniqueViolation(err)) {
+            throw createWmsError('WMS_DUPLICATE', 'A location barcode in this rack already exists.', 409);
+        }
+        throw toWmsError(err, 'Rack creation rejected');
+    });
 }
 
 /**

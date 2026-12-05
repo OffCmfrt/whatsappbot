@@ -53,6 +53,7 @@ const transfersDb = require('../src/services/wms/transfers-db');
 const adjustmentsDb = require('../src/services/wms/adjustments-db');
 const planningDb = require('../src/services/wms/planning-db');
 const auditDb = require('../src/services/wms/audit-db');
+const locationsDb = require('../src/services/wms/locations-db');
 const reconcile = require('../src/services/wms/reconcile');
 
 let Pool; try { Pool = require('pg').Pool; } catch (_) { Pool = null; }
@@ -397,6 +398,83 @@ test('safety: a sweep of Phase 5 writes never changes manual_inventory.quantity'
     const adj = await adjustmentsDb.request(pool, { skuKey: sku, location: 'P5-D', bucket: 'Damaged', systemQty: 0, countedQty: 1, reason: 'Returns not recorded', actor: 'counter' });
     await adjustmentsDb.decide(pool, { id: adj.id, actor: 'wm', decision: 'Approved' });
     assert.equal(await legacyQty(sku), start, 'the legacy mirror column is never written by WMS');
+});
+
+// ── §816 Locations: bulk rack creation is atomic, idempotent and guarded ────
+
+// Atomicity proof needs no database: a stub pool that fails on the second shelf
+// insert shows the whole rack transaction rolls back rather than committing a
+// truncated rack (the pre-fix sequential-createLocation loop could not promise this).
+test('bulk rack creation runs in one transaction and rolls back on a mid-rack failure', async () => {
+    const log = [];
+    let insertCount = 0;
+    const client = {
+        query: async (sql) => {
+            const s = String(sql).trim();
+            if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(s)) { log.push(s); return { rows: [] }; }
+            if (/^SELECT id, code, kind, status FROM wms_locations/.test(s)) return { rows: [] }; // nothing exists yet
+            if (/INSERT INTO wms_locations/.test(s)) {
+                insertCount += 1;
+                if (insertCount === 2) { const e = new Error('simulated shelf insert failure'); throw e; }
+                return { rows: [{ id: insertCount, code: 'x', name: null, kind: 'Storage', rack: null, shelf: null, barcode: 'LOC-x', status: 'Active', created_at: new Date() }] };
+            }
+            if (/INSERT INTO wms_audit/.test(s)) return { rows: [] };
+            return { rows: [] };
+        },
+        release: () => {}
+    };
+    const fakePool = { connect: async () => client };
+    await assert.rejects(
+        () => locationsDb.createRack(fakePool, { rackNumber: 91, shelfCount: 3 }, { actor: 'wm' }),
+        'a failed shelf insert must reject the whole rack'
+    );
+    assert.ok(log.includes('ROLLBACK'), 'the transaction is rolled back, not committed');
+    assert.ok(!log.includes('COMMIT'), 'no partial rack is ever committed');
+});
+
+test('bulk rack creation lands every shelf once and re-running is idempotent', { skip: SKIP }, async () => {
+    await ensureFixtures();
+    // Start from a clean rack number so the first pass is deterministic across runs.
+    await exec(`DELETE FROM wms_stock_balances WHERE location_id IN (SELECT id FROM wms_locations WHERE code LIKE 'R90-S%')`);
+    await exec(`DELETE FROM wms_locations WHERE code LIKE 'R90-S%'`);
+
+    const first = await locationsDb.createRack(pool, { rackNumber: 90, shelfCount: 4 }, { actor: 'wm' });
+    assert.equal(first.rack, 'R90');
+    assert.equal(first.created.length, 4, 'four shelves created');
+    assert.equal(first.skipped.length, 0);
+    const rows = await exec(`SELECT code, kind FROM wms_locations WHERE code LIKE 'R90-S%' ORDER BY code`);
+    assert.deepEqual(rows.rows.map((r) => r.code), ['R90-S01', 'R90-S02', 'R90-S03', 'R90-S04']);
+    assert.ok(rows.rows.every((r) => r.kind === 'Storage'), 'rack shelves are Storage bins');
+
+    const second = await locationsDb.createRack(pool, { rackNumber: 90, shelfCount: 4 }, { actor: 'wm' });
+    assert.equal(second.created.length, 0, 'a re-run creates nothing new');
+    assert.equal(second.skipped.length, 4, 'existing shelves are skipped, not errors');
+});
+
+test('a location cannot be deactivated while it still holds stock', { skip: SKIP }, async () => {
+    await ensureFixtures();
+    // Unique bin per run so the ledger movement this test writes never collides
+    // with a prior run (wms_movements references the location, so the bin must not
+    // be deleted); leaving it behind is harmless in the disposable database.
+    const binCode = 'P5FULL' + PID + (skuCounter + 1);
+    await locationsDb.createLocation(pool, { code: binCode, kind: 'Storage', status: 'Active' }, { actor: 'wm' });
+    const sku = await newSku();
+    await ledgerDb.move(pool, { skuKey: sku, type: 'INWARD', qty: 3, to: { location: await locId(binCode), bucket: 'Sellable' }, actor: 'recv', idempotencyKey: `p5full:${sku}` });
+
+    await assert.rejects(
+        () => locationsDb.setLocationStatus(pool, binCode, { status: 'Inactive', actor: 'wm' }),
+        wmsError('WMS_LOCATION_NOT_EMPTY'),
+        'deactivating a bin that holds stock is refused'
+    );
+    const still = await exec(`SELECT status FROM wms_locations WHERE code = $1`, [binCode]);
+    assert.equal(still.rows[0].status, 'Active', 'the location stays Active after the refusal');
+
+    // Empty it THROUGH the ledger (a real TRANSFER out to an existing bin) rather
+    // than deleting the balance, which would orphan the movement and break the
+    // shared reconciliation invariant. An emptied bin can then be deactivated.
+    await ledgerDb.move(pool, { skuKey: sku, type: 'TRANSFER', qty: 3, from: { location: await locId(binCode), bucket: 'Sellable' }, to: { location: await locId('P5-A'), bucket: 'Sellable' }, actor: 'wm', idempotencyKey: `p5fullout:${sku}` });
+    const after = await locationsDb.setLocationStatus(pool, binCode, { status: 'Inactive', actor: 'wm' });
+    assert.equal(after.status, 'Inactive', 'an empty bin can be deactivated');
 });
 
 test.after(async () => { if (pool) await pool.end(); });

@@ -1037,7 +1037,7 @@
             fKind.appendChild(h('option', { value: '', text: 'Type: all' }));
             LOCATION_TYPES_UI.forEach(function (k) { fKind.appendChild(h('option', { value: k, text: k })); });
             bar.appendChild(fStatus); bar.appendChild(fKind);
-            if (canEdit) bar.appendChild(btn('New location', newLocation));
+            if (canEdit) { bar.appendChild(btn('New location', newLocation)); bar.appendChild(btn('New rack', newRack)); }
             var host = h('div');
             card.appendChild(bar); card.appendChild(host); container.appendChild(card);
             function load() {
@@ -1093,6 +1093,19 @@
                 ], submit: function (v) {
                     return api('/locations', { method: 'POST', body: { code: v.code, name: v.name || null, kind: v.kind || 'Storage', rack: v.rack || null, shelf: v.shelf || null } }).then(function (res) {
                         toast(res.created ? ('Created ' + res.location.code) : ('Location ' + res.location.code + ' already exists.')); load();
+                    });
+                } });
+            }
+            // Bulk rack creation (plan §816): one rack number + shelf count lands
+            // R0n-S01 … R0n-Snn atomically through the same POST /locations verb.
+            function newRack() {
+                formModal({ title: 'Bulk create rack', fields: [
+                    { key: 'rack', label: 'Rack number', type: 'number', required: true, hint: '1–99' },
+                    { key: 'shelfCount', label: 'Shelves', type: 'number', required: true, value: '4', hint: 'Creates R0n-S01 … Snn in one step' }
+                ], submit: function (v) {
+                    return api('/locations', { method: 'POST', body: { rack: Number(v.rack), shelfCount: Number(v.shelfCount) } }).then(function (res) {
+                        var r = res.rack || {};
+                        toast('Rack ' + (r.rack || '') + ': ' + ((r.created || []).length) + ' created, ' + ((r.skipped || []).length) + ' skipped.'); load();
                     });
                 } });
             }

@@ -97,6 +97,20 @@ test('Locations renders real bins and gates create/status by locations.edit', as
     codeInput.value = 'R99-S01';
     findBtn(b.dom.body, 'Confirm').fire('click'); await settle();
     assert.ok(b.calls.some((c) => c.url === '/api/admin/wms/locations' && c.method === 'POST' && c.body.code === 'R99-S01'), 'create posts to /locations');
+
+    // Bulk rack (plan §816): editor-only control that POSTs {rack, shelfCount}.
+    assert.equal(findBtn(mainA, 'New rack'), null, 'no bulk-rack control without locations.edit');
+    assert.ok(findBtn(mainB, 'New rack'), 'bulk-rack control shows for an editor');
+    const rb = makeShell(fetchImpl, ['catalog.view', 'locations.edit']);
+    rb.shell.renderRoute('locations'); await settle();
+    findBtn(rb.dom.getElementById('wmsMain'), 'New rack').fire('click'); await settle();
+    const rackInput = find(rb.dom.body, (n) => n.tagName === 'INPUT' && n.attrs['aria-label'] === 'Rack number');
+    const shelfInput = find(rb.dom.body, (n) => n.tagName === 'INPUT' && n.attrs['aria-label'] === 'Shelves');
+    assert.ok(rackInput && shelfInput, 'the rack dialog asks for a rack number and shelf count');
+    rackInput.value = '7'; shelfInput.value = '5';
+    findBtn(rb.dom.body, 'Confirm').fire('click'); await settle();
+    const rackCall = rb.calls.find((c) => c.method === 'POST' && c.body && c.body.rack === 7);
+    assert.ok(rackCall && rackCall.body.shelfCount === 5, 'bulk rack POSTs {rack, shelfCount} to /locations');
 });
 
 // ── 2. Receiving ────────────────────────────────────────────────────────────
