@@ -53,6 +53,11 @@ CREATE TABLE IF NOT EXISTS zoho_returns (
 -- Existing installs (initializeZohoTables runs this on boot; kept here so a
 -- manual apply matches). Safe to re-run.
 ALTER TABLE zoho_returns ADD COLUMN IF NOT EXISTS last_swept_at TIMESTAMPTZ;
+-- Return-coupon code issued for this credit note, written by the
+-- /send-notification handler when ERS sends the WhatsApp coupon template.
+ALTER TABLE zoho_returns ADD COLUMN IF NOT EXISTS coupon_code TEXT;
+-- Nominal Rupee face value for fixed_amount coupons (null for percentage).
+ALTER TABLE zoho_returns ADD COLUMN IF NOT EXISTS coupon_value NUMERIC(12,2);
 
 -- COD payment reconciliation
 CREATE TABLE IF NOT EXISTS zoho_cod_payments (
@@ -91,6 +96,7 @@ CREATE INDEX IF NOT EXISTS idx_zoho_returns_status ON zoho_returns(status);
 -- queue ordering reads the whole table.
 CREATE INDEX IF NOT EXISTS idx_zoho_returns_sweep ON zoho_returns(status, last_swept_at);
 CREATE INDEX IF NOT EXISTS idx_zoho_returns_created ON zoho_returns(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_zoho_returns_coupon ON zoho_returns(coupon_code);
 CREATE INDEX IF NOT EXISTS idx_zoho_cod_order ON zoho_cod_payments(shopify_order_id);
 CREATE INDEX IF NOT EXISTS idx_zoho_cod_status ON zoho_cod_payments(payment_status);
 CREATE INDEX IF NOT EXISTS idx_zoho_cod_created ON zoho_cod_payments(created_at DESC);

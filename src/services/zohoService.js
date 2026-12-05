@@ -664,6 +664,21 @@ async function initializeZohoTables() {
             ALTER TABLE zoho_returns ADD COLUMN IF NOT EXISTS last_swept_at TIMESTAMPTZ
         `).catch(() => { /* the sweep falls back to ordering by updated_at */ });
 
+        // Return-coupon code issued for this credit note. Populated by the
+        // /send-notification handler when ERS sends the coupon WhatsApp template.
+        // Enables the reconciliation script to join a credit note to the new
+        // order that redeemed it without a Shopify query per row.
+        await pool.query(`
+            ALTER TABLE zoho_returns ADD COLUMN IF NOT EXISTS coupon_code TEXT
+        `).catch(() => {});
+        // Nominal Rupee value of a fixed_amount coupon (null for percentage
+        // coupons, which have no single face value). Stored alongside the code
+        // so the reconciliation table shows the expected discount without
+        // needing to read the new order's payload.
+        await pool.query(`
+            ALTER TABLE zoho_returns ADD COLUMN IF NOT EXISTS coupon_value NUMERIC(12,2)
+        `).catch(() => {});
+
         await pool.query(`
             CREATE TABLE IF NOT EXISTS zoho_cod_payments (
                 id SERIAL PRIMARY KEY,
@@ -716,6 +731,10 @@ async function initializeZohoTables() {
         await pool.query('CREATE INDEX IF NOT EXISTS idx_zoho_sync_created ON zoho_sync_log(created_at DESC)');
         await pool.query('CREATE INDEX IF NOT EXISTS idx_zoho_returns_order ON zoho_returns(shopify_order_id)');
         await pool.query('CREATE INDEX IF NOT EXISTS idx_zoho_returns_status ON zoho_returns(status)');
+        // Supports the coupon-code join in the reconciliation script and the
+        // send-notification UPDATE (which matches on bare order_number WHERE
+        // coupon_code IS NULL).
+        await pool.query('CREATE INDEX IF NOT EXISTS idx_zoho_returns_coupon ON zoho_returns(coupon_code)');
         await pool.query('CREATE INDEX IF NOT EXISTS idx_zoho_cod_order ON zoho_cod_payments(shopify_order_id)');
         await pool.query('CREATE INDEX IF NOT EXISTS idx_zoho_cod_status ON zoho_cod_payments(payment_status)');
         await pool.query('CREATE INDEX IF NOT EXISTS idx_zoho_bundle_sku ON zoho_bundle_map(bundle_sku)');
