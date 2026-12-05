@@ -67,26 +67,31 @@ test('can(): any, the catalog.view alias, and direct checks (§14)', () => {
 });
 
 test('the sidebar hides unimplemented routes and drops a group with nothing visible (§14/G)', () => {
-    // Orders and Exchanges carry the plan's 'any' gate and are now built, so they
-    // appear for EVERY signed-in operator. A receiver (count.run only) sees Stock
-    // counts under Warehouse plus the always-on Orders and packing group.
+    // Phase 5 built the whole Warehouse group's gated screens and the Planning
+    // screens, so a role now sees exactly those it holds a verb for. The 'any'-gate
+    // Locations screen rides along for EVERY signed-in operator.
+    // A receiver (count.run only) sees Locations + Stock counts under Warehouse,
+    // plus the always-on Orders and packing group.
     const groups = Wms.sidebarGroups(['count.run']);
     assert.deepEqual(groups.map((g) => g.group), ['Warehouse', 'Orders and packing']);
-    assert.deepEqual(groups[0].routes.map((r) => r.id), ['counts']);
+    assert.deepEqual(groups[0].routes.map((r) => r.id), ['locations', 'counts']);
     assert.deepEqual(groups[1].routes.map((r) => r.id), ['orders', 'exchanges']);
-    // Empty headings are dropped: a role holding only audit.view (unbuilt) still
-    // sees the 'any' screens and NOTHING else — every other group is absent.
+    // A role holding only audit.view now sees the built Audit log (Phase 5) plus the
+    // always-on Locations and Orders and packing screens — nothing else.
     const auditOnly = Wms.sidebarGroups(['audit.view']);
-    assert.deepEqual(auditOnly.map((g) => g.group), ['Orders and packing']);
+    assert.deepEqual(auditOnly.map((g) => g.group), ['Warehouse', 'Orders and packing', 'Insight']);
+    assert.deepEqual(auditOnly[0].routes.map((r) => r.id), ['locations']);
+    assert.deepEqual(auditOnly[2].routes.map((r) => r.id), ['audit']);
     // reports.view surfaces the built Dashboard, doubles as the catalog.view alias
-    // for Products (§14), and still carries the always-on Orders and packing group.
+    // for Products (§14), carries the always-on Locations screen, and unlocks the
+    // built Reports screen (Insight) — but NOT the unbuilt Packer performance that
+    // shares the same gate (§G hides it).
     const viewer = Wms.sidebarGroups(['reports.view']);
-    // reports.view also unlocks the built Reports screen (Insight), but NOT the
-    // unbuilt Packer performance that shares the same gate (§G hides it).
-    assert.deepEqual(viewer.map((g) => g.group), ['Overview', 'Catalogue', 'Orders and packing', 'Insight']);
+    assert.deepEqual(viewer.map((g) => g.group), ['Overview', 'Catalogue', 'Warehouse', 'Orders and packing', 'Insight']);
     assert.deepEqual(viewer[0].routes.map((r) => r.id), ['dashboard']);
     assert.deepEqual(viewer[1].routes.map((r) => r.id), ['products']);
-    assert.deepEqual(viewer[3].routes.map((r) => r.id), ['reports']);
+    assert.deepEqual(viewer[2].routes.map((r) => r.id), ['locations']);
+    assert.deepEqual(viewer[4].routes.map((r) => r.id), ['reports']);
 });
 
 test('capsFromMatrix derives capabilities from the live /permissions/matrix (§ reuse, no new auth)', () => {
@@ -108,10 +113,12 @@ test('parseHash resolves known routes and ignores junk; default lands on a visib
     assert.equal(Wms.parseHash('/dashboard'), 'dashboard');
     assert.equal(Wms.parseHash('#/made-up'), null);
     assert.equal(Wms.parseHash(''), null);
-    assert.equal(Wms.defaultRouteId(['count.run']), 'counts', 'Warehouse precedes Orders so a receiver still lands on Stock counts');
+    // With only count.run the Warehouse group leads and Locations (gate 'any')
+    // precedes Stock counts in the plan order, so a receiver now lands on Locations.
+    assert.equal(Wms.defaultRouteId(['count.run']), 'locations', 'the always-visible Locations screen leads the Warehouse group');
     // With no capabilities at all the 'any' screens still show, so the bare landing
-    // route is the first of them (Orders), never a blank screen.
-    assert.equal(Wms.defaultRouteId([]), 'orders');
+    // route is the first of them (Locations), never a blank screen.
+    assert.equal(Wms.defaultRouteId([]), 'locations');
 });
 
 // ── shared api() ───────────────────────────────────────────────────────────
@@ -228,10 +235,11 @@ test('the shell reuses the existing Stock Counts screen with the shared api inje
 test('an unimplemented route shows "not available yet" and never fake data (§14/G)', () => {
     const dom = makeDom(['wmsSidebar', 'wmsMain']);
     const shell = Wms.createWms({ document: dom, location: { hash: '' }, fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ success: true }) }) });
-    // Receiving is permitted here but still Phase 5, so it must read "not available
-    // yet" — a registered route never renders fabricated operational data.
-    shell.state.caps = ['inward.receive', 'reports.view', 'catalog.view'];
-    shell.renderRoute('receiving');
+    // The Packing station is permitted here but is still Phase 6, so it must read
+    // "not available yet" — a registered route never renders fabricated operational
+    // data. (Receiving, its neighbour, is now a built Phase 5 screen.)
+    shell.state.caps = ['pack.orders', 'reports.view', 'catalog.view'];
+    shell.renderRoute('station');
     const main = dom.getElementById('wmsMain');
     assert.match(main.children[0].children.map((c) => c.textContent).join(' '), /not available yet|later WMS phase/i);
 });

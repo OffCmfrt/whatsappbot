@@ -319,9 +319,9 @@ test('live: ordersOverview and exchangesOverview run their real SQL against the 
     await livePool.query('DELETE FROM store_shoppers');
 });
 
-test('live: forecastOverview reads real Available/Physical and honestly gates planning (§E/H)', { skip: LIVE_SKIP }, async () => {
-    // manual_inventory + the ledger tables were provisioned by the dashboard live
-    // test earlier in this file (sequential, same pool). Ensure the catalogue row.
+test('live: forecastOverview reads real Available/Physical and real planning figures now the Phase 5 series exists (§E/§11)', { skip: LIVE_SKIP }, async () => {
+    // manual_inventory + the ledger + the Phase 5 planning tables were provisioned
+    // by the earlier live tests in this file (sequential, same pool).
     await livePool.query(`CREATE TABLE IF NOT EXISTS manual_inventory (
         id SERIAL PRIMARY KEY, product_name VARCHAR(255) NOT NULL, category VARCHAR(100),
         size VARCHAR(10) NOT NULL, sku_key VARCHAR(255) UNIQUE NOT NULL, quantity INTEGER DEFAULT 0,
@@ -330,13 +330,18 @@ test('live: forecastOverview reads real Available/Physical and honestly gates pl
         VALUES ('Live Prod', 'M', 'live-fc-m', 3, 5) ON CONFLICT (sku_key) DO NOTHING`);
 
     const page = await readSide.forecastOverview(livePool, { limit: 100 });
-    // wms_sales_history is not created by the Phase 1–3 schema → planning stays gated.
-    assert.equal(page.planningAvailable, false, 'no demand series table in Phase 4 → planning gated, not faked');
-    assert.ok(page.reason);
+    // Phase 5: wms_sales_history + the planning tables now exist → the real forecast
+    // engine runs; planning is no longer gated.
+    assert.equal(page.planningAvailable, true, 'Phase 5 planning tables present → the planner is live, not gated');
+    assert.equal(page.reason, null);
     const row = page.rows.find((r) => r.skuKey === 'live-fc-m');
     assert.ok(row, 'the live catalogue SKU is listed');
     assert.ok(Number.isInteger(row.available) && Number.isInteger(row.physical), 'Available/Physical are real integers off the ledger');
-    assert.equal(row.suggested, null, 'no fabricated reorder suggestion');
+    // A SKU with no demand series still computes real figures (dailyDemand 0 → 'No
+    // sales yet'), never the fabricated null of Phase 4 — the numbers are derived.
+    assert.ok(typeof row.flag === 'string' && row.flag, 'the flag is a computed value, not a null placeholder');
+    assert.ok(Number.isFinite(row.dailyDemand), 'dailyDemand is a computed number off the series');
+    assert.ok(Number.isInteger(row.suggested), 'suggested is a computed whole number, never null now the engine runs');
     assert.ok(page.nextCursor === null || typeof page.nextCursor === 'string', 'keyset cursor (sku_key) or null — never an OFFSET');
     await livePool.query(`DELETE FROM manual_inventory WHERE sku_key = 'live-fc-m'`);
 });

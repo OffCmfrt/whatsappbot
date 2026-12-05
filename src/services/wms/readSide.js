@@ -19,6 +19,7 @@
  */
 
 const { STOCK_BUCKETS } = require('./constants');
+const planningDb = require('./planning-db');
 
 function num(v) {
     const n = Number(v);
@@ -316,6 +317,7 @@ async function exchangesOverview(dbPool, opts = {}) {
 async function forecastOverview(dbPool, opts = {}) {
     const limit = Math.min(Math.max(Number(opts.limit) || 50, 1), 200);
     const cursor = typeof opts.cursor === 'string' && opts.cursor ? opts.cursor : null;
+    const settings = opts.settings || {};
 
     const client = await dbPool.connect();
     let skus;
@@ -340,14 +342,35 @@ async function forecastOverview(dbPool, opts = {}) {
     const sorted = skus.slice().sort((a, b) => (a.skuKey < b.skuKey ? -1 : a.skuKey > b.skuKey ? 1 : 0));
     const window = cursor ? sorted.filter((s) => s.skuKey > cursor) : sorted;
     const page = window.slice(0, limit);
-    const rows = page.map((s) => ({
-        skuKey: s.skuKey, productName: s.productName, size: s.size,
-        available: s.available, physical: s.physical,
-        // Planning figures: only real once calculateForecast() has a series to read.
-        dailyDemand: null, sigma: null, onOrder: null, eventMultiplier: null,
-        leadTime: null, daysOfCover: null, safetyStock: null, reorderPoint: null,
-        demandLeadReview: null, suggested: null, flag: null
-    }));
+
+    // Phase 5: with the planning tables present, run the real forecast engine over
+    // the page (one shared connection). A failure degrades to gated, never faked.
+    let planning = {};
+    if (planningAvailable) {
+        try {
+            planning = await planningDb.forecastRows(dbPool, page.map((s) => ({
+                skuKey: s.skuKey, available: s.available, physical: s.physical
+            })), settings);
+        } catch (_) { planningAvailable = false; reason = 'The reorder planner could not run against the demand series right now.'; }
+    }
+
+    const rows = page.map((s) => {
+        const p = planning[s.skuKey] || null;
+        return Object.assign({
+            skuKey: s.skuKey, productName: s.productName, size: s.size,
+            available: s.available, physical: s.physical
+        }, p ? {
+            dailyDemand: p.dailyDemand, sigma: p.sigma, onOrder: p.onOrder,
+            eventMultiplier: p.eventMultiplier, leadTime: p.leadTime, daysOfCover: p.daysOfCover,
+            safetyStock: p.safetyStock, reorderPoint: p.reorderPoint,
+            demandLeadReview: p.demandLeadReview, suggested: p.suggested, flag: p.flag
+        } : {
+            // Planning figures stay null (never a fabricated zero) until the engine runs.
+            dailyDemand: null, sigma: null, onOrder: null, eventMultiplier: null,
+            leadTime: null, daysOfCover: null, safetyStock: null, reorderPoint: null,
+            demandLeadReview: null, suggested: null, flag: null
+        });
+    });
     const last = page[page.length - 1];
     const nextCursor = (page.length === limit && last) ? last.skuKey : null;
 

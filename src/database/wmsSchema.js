@@ -23,7 +23,16 @@
 const fs = require('fs');
 const path = require('path');
 
-const SQL_FILE = path.join(__dirname, 'add_wms_ledger.sql');
+// Ordered: the Phase 1 ledger foundation first (it owns wms_locations,
+// wms_movements and the append-only trigger), then Phase 5 warehouse tables
+// that carry foreign keys into manual_inventory and wms_purchase_orders.
+const SQL_FILES = [
+    path.join(__dirname, 'add_wms_ledger.sql'),
+    path.join(__dirname, 'add_wms_phase5.sql')
+];
+// Backwards-compatible single-file handle (the Phase 1 baseline document and a
+// couple of tests reference the ledger file by name).
+const SQL_FILE = SQL_FILES[0];
 const STEP_MARKER = /^--\s*@@WMS_STEP@@\s*$/m;
 // Only a *statement-level* transaction-control line (BEGIN; / COMMIT;) is
 // stripped for the boot path. The trailing semicolon is load-bearing: the
@@ -34,7 +43,10 @@ const STEP_MARKER = /^--\s*@@WMS_STEP@@\s*$/m;
 const TX_CONTROL = /^\s*(BEGIN|COMMIT)\s*;\s*$/i;
 
 function readSql() {
-    return fs.readFileSync(SQL_FILE, 'utf8');
+    return SQL_FILES
+        .filter((file) => fs.existsSync(file))
+        .map((file) => fs.readFileSync(file, 'utf8'))
+        .join('\n');
 }
 
 /**
@@ -123,6 +135,7 @@ async function wmsSchemaReady(dbPool) {
 
 module.exports = {
     SQL_FILE,
+    SQL_FILES,
     REQUIRED_TABLES,
     readSql,
     splitSteps,

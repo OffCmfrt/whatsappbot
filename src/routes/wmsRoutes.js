@@ -47,6 +47,12 @@ const labels = require('../services/wms/labels');
 const countsDb = require('../services/wms/counts-db');
 const readSide = require('../services/wms/readSide');
 const reports = require('../services/wms/reports');
+const adjustmentsDb = require('../services/wms/adjustments-db');
+const qcDb = require('../services/wms/qc-db');
+const transfersDb = require('../services/wms/transfers-db');
+const receivingDb = require('../services/wms/receiving-db');
+const planningDb = require('../services/wms/planning-db');
+const auditDb = require('../services/wms/audit-db');
 
 const API_VERSION = 'wms-phase1';
 
@@ -68,6 +74,12 @@ function createRouter(overrides = {}) {
         countsDb,
         readSide,
         reports,
+        adjustmentsDb,
+        qcDb,
+        transfersDb,
+        receivingDb,
+        planningDb,
+        auditDb,
         isMissingTable: wmsDb.isMissingTable
     }, overrides);
 
@@ -100,6 +112,19 @@ function createRouter(overrides = {}) {
 
     function bodyOf(req) {
         return req.body && typeof req.body === 'object' ? req.body : {};
+    }
+
+    // The first hop of X-Forwarded-For, else the socket IP — recorded on every
+    // ledger movement so the audit trail says where the button was pressed.
+    function clientIp(req) {
+        return (req.headers['x-forwarded-for'] || req.ip || '').toString().split(',')[0].trim() || null;
+    }
+
+    // Reuse the caller's Idempotency-Key header (the shared api() always sends one
+    // for a non-GET) so a network retry of a scan/approval cannot apply twice.
+    function idemKey(req) {
+        const b = bodyOf(req);
+        return b.idempotencyKey || req.headers['idempotency-key'] || null;
     }
 
     // ── authentication and the WMS permission gate ─────────────────────────
@@ -293,11 +318,12 @@ function createRouter(overrides = {}) {
         res.json(Object.assign({ success: true }, page));
     }));
 
-    // Phase 4D read side. Forecast = ledger-backed Available/Physical now, planning
-    // figures gated on the Phase 5 series (§H: no fabricated suggestions).
+    // Phase 4D read side, made real in Phase 5. Forecast = ledger-backed Available/
+    // Physical plus, once the planning tables exist, the live calculateForecast()
+    // engine over the demand series, open POs and demand-event uplift (§11).
     router.get('/forecast', wmsCan('forecast.edit'), asyncRoute(async (req, res) => {
         const page = await deps.readSide.forecastOverview(deps.pool, {
-            limit: req.query.limit, cursor: req.query.cursor
+            limit: req.query.limit, cursor: req.query.cursor, settings: req.wmsSettings
         });
         res.json(Object.assign({ success: true }, page));
     }));
@@ -693,6 +719,316 @@ function createRouter(overrides = {}) {
         const session = await deps.countsDb.reject(deps.pool, { sessionId: Number(req.params.id), actor: req.wms.username, reason: bodyOf(req).reason });
         deps.logOperatorActivity(req, 'wms.count.reject', String(session.no || req.params.id));
         res.json({ success: true, session });
+    }));
+
+    // ── Phase 5 warehouse writes ───────────────────────────────────────────
+    //
+    // Every stock-changing flow below books through the GOVERNED ledger only
+    // (adjustments/qc/transfers/receiving all call ledger-db), never a direct
+    // balance UPDATE and never manual_inventory.quantity. Reads work in shadow
+    // mode; anything that moves stock is gated opts.ledger so the flag cannot be
+    // bypassed. Bookkeeping flows that touch no live stock (raising an adjustment,
+    // receiving scans, POs, planning) are gated by their dotted verb alone.
+
+    // ── stock adjustments (§8.4) ──
+    // REQUEST and APPROVE are separate verbs and separate people. A request only
+    // enqueues (no stock write); approval is what moves stock, through an
+    // ADJUSTMENT movement, and refuses its own author four-eyes inside the service.
+    router.get('/adjustments', wmsCan('adjustment.request'), asyncRoute(async (req, res) => {
+        const page = await deps.adjustmentsDb.list(deps.pool, {
+            state: req.query.state || null, skuKey: req.query.sku || null,
+            limit: req.query.limit, cursor: req.query.cursor
+        });
+        res.json({ success: true, reasons: deps.adjustmentsDb.ADJ_REASONS, ...page });
+    }));
+
+    router.get('/adjustments/pending-count', wmsCan('adjustment.request'), asyncRoute(async (req, res) => {
+        res.json({ success: true, pending: await deps.adjustmentsDb.pendingCount(deps.pool) });
+    }));
+
+    router.get('/adjustments/:id', wmsCan('adjustment.request'), asyncRoute(async (req, res) => {
+        const adjustment = await deps.adjustmentsDb.get(deps.pool, req.params.id);
+        if (!adjustment) throw Object.assign(new Error('No such adjustment.'), { code: 'WMS_NOT_FOUND', status: 404 });
+        res.json({ success: true, adjustment });
+    }));
+
+    router.post('/adjustments', wmsCan('adjustment.request'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const adjustment = await deps.adjustmentsDb.request(deps.pool, {
+            skuKey: body.skuKey, location: body.location, bucket: body.bucket,
+            systemQty: body.systemQty, countedQty: body.countedQty, reason: body.reason,
+            remarks: body.remarks, evidence: body.evidence, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.adjustment.request', String(adjustment.no || adjustment.id));
+        res.status(201).json({ success: true, adjustment });
+    }));
+
+    router.post('/adjustments/:id/approve', wmsCan('adjustment.approve', { ledger: true }), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const adjustment = await deps.adjustmentsDb.decide(deps.pool, {
+            id: req.params.id, actor: req.wms.username, actorRole: req.wms.wmsRole,
+            decision: 'Approved', reason: body.reason || null, ip: clientIp(req)
+        });
+        deps.logOperatorActivity(req, 'wms.adjustment.approve', String(adjustment.no || adjustment.id));
+        res.json({ success: true, adjustment });
+    }));
+
+    router.post('/adjustments/:id/reject', wmsCan('adjustment.approve'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const adjustment = await deps.adjustmentsDb.decide(deps.pool, {
+            id: req.params.id, actor: req.wms.username, actorRole: req.wms.wmsRole,
+            decision: 'Rejected', reason: body.reason || null
+        });
+        deps.logOperatorActivity(req, 'wms.adjustment.reject', String(adjustment.no || adjustment.id));
+        res.json({ success: true, adjustment });
+    }));
+
+    // ── returns QC and damaged stock (§8.2) ──
+    // Both tabs are DERIVED FROM BALANCES, never a queue table. Every decision is
+    // one governed movement. A return can only reach Sellable through QC_PASS, so
+    // an un-inspected return is structurally never sellable stock.
+    router.get('/qc/hold', wmsCan('qc.decide'), asyncRoute(async (req, res) => {
+        res.json({ success: true, items: await deps.qcDb.listQcHold(deps.pool, { limit: req.query.limit }) });
+    }));
+
+    router.get('/qc/damaged', wmsCan('qc.decide'), asyncRoute(async (req, res) => {
+        res.json({ success: true, items: await deps.qcDb.listDamaged(deps.pool, { limit: req.query.limit }) });
+    }));
+
+    router.post('/qc/decide', wmsCan('qc.decide', { ledger: true }), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.qcDb.decide(deps.pool, {
+            skuKey: body.skuKey, location: body.location, decision: body.decision,
+            qty: body.qty, putAway: body.putAway, destination: body.destination,
+            notes: body.notes, actor: req.wms.username, actorRole: req.wms.wmsRole,
+            idempotencyKey: idemKey(req), ip: clientIp(req)
+        });
+        deps.logOperatorActivity(req, 'wms.qc.decide', `${body.decision} ${body.skuKey} ×${body.qty}`);
+        res.json({ success: true, ...result });
+    }));
+
+    router.post('/qc/write-off', wmsCan('qc.decide', { ledger: true }), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.qcDb.writeOff(deps.pool, {
+            skuKey: body.skuKey, location: body.location, qty: body.qty, reason: body.reason,
+            actor: req.wms.username, actorRole: req.wms.wmsRole, idempotencyKey: idemKey(req), ip: clientIp(req)
+        });
+        deps.logOperatorActivity(req, 'wms.qc.write_off', `${body.skuKey} ×${body.qty}`);
+        res.json({ success: true, ...result });
+    }));
+
+    router.post('/qc/return-manufacturer', wmsCan('qc.decide', { ledger: true }), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.qcDb.returnToManufacturer(deps.pool, {
+            skuKey: body.skuKey, location: body.location, bucket: body.bucket,
+            qty: body.qty, reason: body.reason, actor: req.wms.username, actorRole: req.wms.wmsRole,
+            idempotencyKey: idemKey(req), ip: clientIp(req)
+        });
+        deps.logOperatorActivity(req, 'wms.qc.return_manufacturer', `${body.skuKey} ×${body.qty}`);
+        res.json({ success: true, ...result });
+    }));
+
+    router.post('/qc/damage-found', wmsCan('qc.decide', { ledger: true }), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.qcDb.markDamaged(deps.pool, {
+            skuKey: body.skuKey, location: body.location, qty: body.qty,
+            destination: body.destination, what: body.what, actor: req.wms.username, actorRole: req.wms.wmsRole,
+            idempotencyKey: idemKey(req), ip: clientIp(req)
+        });
+        deps.logOperatorActivity(req, 'wms.qc.damage_found', `${body.skuKey} ×${body.qty}`);
+        res.json({ success: true, ...result });
+    }));
+
+    // ── bin transfers (§8.3) ──
+    router.post('/transfers', wmsCan('stock.transfer', { ledger: true }), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.transfersDb.transfer(deps.pool, {
+            skuKey: body.skuKey, qty: body.qty, fromLocation: body.fromLocation,
+            toLocation: body.toLocation, bucket: body.bucket, reason: body.reason,
+            actor: req.wms.username, actorRole: req.wms.wmsRole, idempotencyKey: idemKey(req), ip: clientIp(req)
+        });
+        deps.logOperatorActivity(req, 'wms.transfer', `${body.skuKey} ${body.fromLocation}→${body.toLocation} ×${body.qty}`);
+        res.status(result.replayed ? 200 : 201).json({ success: true, ...result });
+    }));
+
+    // What a shelf currently holds — feeds the transfer form's unit cap and the
+    // Locations screen's per-bin view. Reuses the ledger balances, no new table.
+    router.get('/locations/:code/stock', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, code: req.params.code, items: await deps.transfersDb.locationStock(deps.pool, req.params.code, { limit: req.query.limit }) });
+    }));
+
+    // ── inward receiving (§8.1) ──
+    // Opening a session, scanning and correcting readings record no live stock,
+    // so they need only inward.receive. Only CONFIRM writes the ledger, and it is
+    // gated opts.ledger; an unapproved over-receipt is refused by the service.
+    router.get('/receiving', wmsCan('inward.receive'), asyncRoute(async (req, res) => {
+        const page = await deps.receivingDb.list(deps.pool, {
+            state: req.query.state || null, limit: req.query.limit, cursor: req.query.cursor
+        });
+        res.json({ success: true, types: deps.receivingDb.INWARD_TYPES, ...page });
+    }));
+
+    router.post('/receiving', wmsCan('inward.receive'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const session = await deps.receivingDb.create(deps.pool, {
+            type: body.type, poId: body.poId, location: body.location, notes: body.notes, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.receiving.create', String(session.no || session.id));
+        res.status(201).json({ success: true, session });
+    }));
+
+    router.get('/receiving/:id', wmsCan('inward.receive'), asyncRoute(async (req, res) => {
+        const view = await deps.receivingDb.get(deps.pool, req.params.id);
+        if (!view) throw Object.assign(new Error('No such receiving session.'), { code: 'WMS_NOT_FOUND', status: 404 });
+        res.json({ success: true, ...view });
+    }));
+
+    router.post('/receiving/:id/scan', wmsCan('inward.receive'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.receivingDb.scan(deps.pool, {
+            sessionId: req.params.id, barcode: body.barcode, damaged: Boolean(body.damaged),
+            actor: req.wms.username, idempotencyKey: idemKey(req)
+        });
+        res.json({ success: true, ...result });
+    }));
+
+    router.post('/receiving/:id/remove-one', wmsCan('inward.receive'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.receivingDb.removeOne(deps.pool, {
+            sessionId: req.params.id, lineId: body.lineId, actor: req.wms.username, idempotencyKey: idemKey(req)
+        });
+        res.json({ success: true, ...result });
+    }));
+
+    router.post('/receiving/:id/approve-excess', wmsCan('inward.approve_excess'), asyncRoute(async (req, res) => {
+        const session = await deps.receivingDb.approveExcess(deps.pool, { sessionId: req.params.id, actor: req.wms.username });
+        deps.logOperatorActivity(req, 'wms.receiving.approve_excess', String(session.no || session.id));
+        res.json({ success: true, session });
+    }));
+
+    router.post('/receiving/:id/state', wmsCan('inward.receive'), asyncRoute(async (req, res) => {
+        const session = await deps.receivingDb.setState(deps.pool, req.params.id, bodyOf(req).state, req.wms.username);
+        deps.logOperatorActivity(req, 'wms.receiving.state', `${session.no || req.params.id} → ${session.state}`);
+        res.json({ success: true, session });
+    }));
+
+    router.post('/receiving/:id/confirm', wmsCan('inward.receive', { ledger: true }), asyncRoute(async (req, res) => {
+        const result = await deps.receivingDb.confirm(deps.pool, {
+            sessionId: req.params.id, actor: req.wms.username, actorRole: req.wms.wmsRole, ip: clientIp(req)
+        });
+        deps.logOperatorActivity(req, 'wms.receiving.confirm', `${result.session.no} ${result.movements}m`);
+        res.json({ success: true, ...result });
+    }));
+
+    // ── purchase orders (§11.3) ──
+    // POs never touch stock: they feed the forecast's on-order figure and are the
+    // pre-fill a receiving session books against. Gated po.edit, not ledger.
+    router.get('/purchase-orders', wmsCan('po.edit'), asyncRoute(async (req, res) => {
+        const page = await deps.planningDb.listPurchaseOrders(deps.pool, {
+            state: req.query.state || null, limit: req.query.limit, cursor: req.query.cursor
+        });
+        res.json({ success: true, states: deps.planningDb.PO_STATES, ...page });
+    }));
+
+    router.post('/purchase-orders', wmsCan('po.edit'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.planningDb.createPurchaseOrder(deps.pool, {
+            manufacturerId: body.manufacturerId, expectedDate: body.expectedDate,
+            notes: body.notes, lines: body.lines, state: body.state, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.po.create', String(result.po.no));
+        res.status(201).json({ success: true, ...result });
+    }));
+
+    router.get('/purchase-orders/:id', wmsCan('po.edit'), asyncRoute(async (req, res) => {
+        const result = await deps.planningDb.getPurchaseOrder(deps.pool, req.params.id);
+        if (!result) throw Object.assign(new Error('No such purchase order.'), { code: 'WMS_NOT_FOUND', status: 404 });
+        res.json({ success: true, ...result });
+    }));
+
+    router.post('/purchase-orders/:id/state', wmsCan('po.edit'), asyncRoute(async (req, res) => {
+        const po = await deps.planningDb.setPurchaseOrderState(deps.pool, req.params.id, { state: bodyOf(req).state, actor: req.wms.username });
+        deps.logOperatorActivity(req, 'wms.po.state', `${po.no} → ${po.state}`);
+        res.json({ success: true, po });
+    }));
+
+    // ── manufacturers (§11.4) ──
+    router.get('/manufacturers', wmsCan('po.edit'), asyncRoute(async (req, res) => {
+        res.json({ success: true, items: await deps.planningDb.listManufacturers(deps.pool) });
+    }));
+
+    router.post('/manufacturers', wmsCan('po.edit'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const manufacturer = await deps.planningDb.createManufacturer(deps.pool, {
+            name: body.name, leadTimeDays: body.leadTimeDays, moq: body.moq, notes: body.notes, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.manufacturer.create', String(manufacturer.name));
+        res.status(201).json({ success: true, manufacturer });
+    }));
+
+    router.patch('/manufacturers/:id', wmsCan('po.edit'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const manufacturer = await deps.planningDb.updateManufacturer(deps.pool, req.params.id, {
+            leadTimeDays: body.leadTimeDays, moq: body.moq, status: body.status, notes: body.notes, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.manufacturer.update', String(req.params.id));
+        res.json({ success: true, manufacturer });
+    }));
+
+    // Attach planning overrides (default manufacturer, lead time, safety stock,
+    // reorder point, buffer, cost) to a SKU. Feeds the forecast, writes no stock.
+    router.post('/skus/:skuKey/planning', wmsCan('po.edit'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const planning = await deps.planningDb.upsertSkuPlanning(deps.pool, {
+            skuKey: req.params.skuKey, manufacturerId: body.manufacturerId,
+            leadTimeDays: body.leadTimeDays, safetyStock: body.safetyStock,
+            reorderPoint: body.reorderPoint, shopifyBuffer: body.shopifyBuffer,
+            cost: body.cost, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.sku.planning', String(req.params.skuKey));
+        res.json({ success: true, planning });
+    }));
+
+    // ── demand events (§11.4) ──
+    router.get('/demand-events', wmsCan('forecast.edit'), asyncRoute(async (req, res) => {
+        res.json({ success: true, items: await deps.planningDb.listDemandEvents(deps.pool) });
+    }));
+
+    router.post('/demand-events', wmsCan('forecast.edit'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const event = await deps.planningDb.createDemandEvent(deps.pool, {
+            name: body.name, multiplier: body.multiplier, startsOn: body.startsOn,
+            endsOn: body.endsOn, affectedSkuKeys: body.affectedSkuKeys, actor: req.wms.username
+        });
+        deps.logOperatorActivity(req, 'wms.demand_event.create', String(event.name));
+        res.status(201).json({ success: true, event });
+    }));
+
+    router.post('/demand-events/:id/cancel', wmsCan('forecast.edit'), asyncRoute(async (req, res) => {
+        const event = await deps.planningDb.cancelDemandEvent(deps.pool, req.params.id, { actor: req.wms.username });
+        deps.logOperatorActivity(req, 'wms.demand_event.cancel', String(req.params.id));
+        res.json({ success: true, event });
+    }));
+
+    // ── sales history (§11.2) ──
+    // The demand series the forecast reads. Upserts by (sku, day); a re-import of
+    // the same day replaces it. Writes no stock; feeds reorder calculations.
+    router.post('/sales-history/import', wmsCan('forecast.edit'), asyncRoute(async (req, res) => {
+        const body = bodyOf(req);
+        const result = await deps.planningDb.importSalesHistory(deps.pool, body.rows || body, { actor: req.wms.username, source: body.source || 'csv' });
+        deps.logOperatorActivity(req, 'wms.sales_history.import', `${result.upserted} upserted`);
+        res.json({ success: true, ...result });
+    }));
+
+    // ── audit log (§14 Insight) ──
+    // Read-only over the append-only wms_audit. Keyset-paged, filterable.
+    router.get('/audit', wmsCan('audit.view'), asyncRoute(async (req, res) => {
+        const page = await deps.auditDb.listAudit(deps.pool, {
+            actor: req.query.actor || null, entity: req.query.entity || null,
+            action: req.query.action || null, from: req.query.from || null,
+            to: req.query.to || null, limit: req.query.limit, cursor: req.query.cursor
+        });
+        res.json({ success: true, ...page });
     }));
 
     // ── shadow mode ────────────────────────────────────────────────────────

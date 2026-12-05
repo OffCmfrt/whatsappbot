@@ -61,24 +61,24 @@
         { id: 'dashboard', label: 'Dashboard', group: 'Overview', gate: 'reports.view', implemented: true },
         { id: 'products', label: 'Products and SKUs', group: 'Catalogue', gate: 'catalog.view', implemented: true },
         { id: 'labels', label: 'Barcode labels', group: 'Catalogue', gate: 'labels.print', implemented: true },
-        { id: 'receiving', label: 'Receiving', group: 'Warehouse', gate: 'inward.receive', implemented: false },
-        { id: 'qc', label: 'Returns QC', group: 'Warehouse', gate: 'qc.decide', implemented: false },
-        { id: 'locations', label: 'Locations', group: 'Warehouse', gate: 'any', implemented: false },
-        { id: 'transfers', label: 'Transfers', group: 'Warehouse', gate: 'stock.transfer', implemented: false },
+        { id: 'receiving', label: 'Receiving', group: 'Warehouse', gate: 'inward.receive', implemented: true },
+        { id: 'qc', label: 'Returns QC', group: 'Warehouse', gate: 'qc.decide', implemented: true },
+        { id: 'locations', label: 'Locations', group: 'Warehouse', gate: 'any', implemented: true },
+        { id: 'transfers', label: 'Transfers', group: 'Warehouse', gate: 'stock.transfer', implemented: true },
         { id: 'counts', label: 'Stock counts', group: 'Warehouse', gate: 'count.run', implemented: true },
-        { id: 'adjustments', label: 'Adjustments', group: 'Warehouse', gate: 'adjustment.request', implemented: false },
+        { id: 'adjustments', label: 'Adjustments', group: 'Warehouse', gate: 'adjustment.request', implemented: true },
         { id: 'orders', label: 'Orders', group: 'Orders and packing', gate: 'any', implemented: true },
         { id: 'exchanges', label: 'Exchanges', group: 'Orders and packing', gate: 'any', implemented: true },
         { id: 'station', label: 'Packing station', group: 'Orders and packing', gate: 'pack.orders', implemented: false },
         { id: 'exceptions', label: 'Exceptions', group: 'Orders and packing', gate: 'pack.supervise', implemented: false },
         { id: 'videos', label: 'Packing videos', group: 'Orders and packing', gate: 'video.view', implemented: false },
         { id: 'forecast', label: 'Forecast and reorder', group: 'Planning', gate: 'forecast.edit', implemented: true },
-        { id: 'purchase-orders', label: 'Purchase orders', group: 'Planning', gate: 'po.edit', implemented: false },
-        { id: 'manufacturers', label: 'Manufacturers', group: 'Planning', gate: 'po.edit', implemented: false },
-        { id: 'demand-events', label: 'Demand events', group: 'Planning', gate: 'forecast.edit', implemented: false },
+        { id: 'purchase-orders', label: 'Purchase orders', group: 'Planning', gate: 'po.edit', implemented: true },
+        { id: 'manufacturers', label: 'Manufacturers', group: 'Planning', gate: 'po.edit', implemented: true },
+        { id: 'demand-events', label: 'Demand events', group: 'Planning', gate: 'forecast.edit', implemented: true },
         { id: 'reports', label: 'Reports', group: 'Insight', gate: 'reports.view', implemented: true },
         { id: 'performance', label: 'Packer performance', group: 'Insight', gate: 'reports.view', implemented: false },
-        { id: 'audit', label: 'Audit log', group: 'Insight', gate: 'audit.view', implemented: false },
+        { id: 'audit', label: 'Audit log', group: 'Insight', gate: 'audit.view', implemented: true },
         { id: 'users', label: 'Users and roles', group: 'Admin', gate: 'users.manage', implemented: false },
         { id: 'config', label: 'Settings', group: 'Admin', gate: 'config.edit', implemented: true },
         { id: 'integrations', label: 'Integrations', group: 'Admin', gate: 'config.edit', implemented: false }
@@ -539,6 +539,8 @@
                     bar.appendChild(sel); controls.push({ el: sel, key: f.key });
                 });
             }
+            // Optional toolbar buttons (e.g. 'New session') appended after filters.
+            (cfg.actions || []).forEach(function (a) { if (a) bar.appendChild(a); });
             var tableHost = h('div');
             var moreHost = h('div', { class: 'wms-more' });
             card.appendChild(bar); card.appendChild(tableHost); card.appendChild(moreHost);
@@ -585,6 +587,8 @@
             }
             controls.forEach(function (c) { if (c.el.tagName === 'select') c.el.addEventListener('change', function () { load(true); }); });
             load(true);
+            // Expose a refresh handle so a write action can re-pull without remount.
+            return { reload: function () { return load(true); } };
         }
 
         function mountOrders(container) {
@@ -961,6 +965,466 @@
             return renderPanel();
         }
 
+        // ── Phase 5 warehouse-write screens ────────────────────────────────
+        // Every screen renders only real fields the API returns (§H), routes every
+        // write through the shared api() (idempotency + one retry, §15/§19) and the
+        // governed ledger endpoints, and shows a write control only when the role
+        // holds the verb. Ledger-gated writes surface the server's 503 verbatim,
+        // because production keeps the WMS flags off — the UI never fakes success.
+        var LOCATION_TYPES_UI = ['Storage', 'Inward', 'Packing', 'QC', 'Damaged', 'Quarantine'];
+        var RCV_STATES_UI = ['Open', 'Paused', 'Confirmed', 'Cancelled'];
+        var INWARD_TYPES_UI = ['Purchase', 'Manufacturer', 'CustomerReturn', 'RTO', 'ExchangeReturn', 'Other'];
+        var PO_STATES_UI = ['Draft', 'Placed', 'Confirmed', 'InProduction', 'Dispatched', 'PartiallyReceived', 'Closed', 'Cancelled'];
+        var TRANSFER_BUCKETS_UI = [{ value: 'Sellable', label: 'Sellable' }, { value: 'QCHold', label: 'QC hold' }, { value: 'Damaged', label: 'Damaged' }];
+
+        function mkField(labelText, input) {
+            var wrap = h('div', { class: 'wms-field' });
+            wrap.appendChild(h('label', { text: labelText }));
+            wrap.appendChild(input);
+            return wrap;
+        }
+        // A small form dialog reused by every Phase 5 write. Reads .value off each
+        // control; a submit function returning a rejected promise keeps the dialog
+        // open and toasts the server message (modal() already does this).
+        function formModal(opts) {
+            var inputs = {};
+            var body = h('div');
+            opts.fields.forEach(function (f) {
+                var input;
+                if (f.type === 'select') {
+                    input = h('select', { class: 'ict-input', 'aria-label': f.label });
+                    input.appendChild(h('option', { value: '', text: f.placeholder || 'Select…' }));
+                    (f.options || []).forEach(function (o) { input.appendChild(h('option', { value: o.value, text: o.label })); });
+                    if (f.value != null) { input.setAttribute('value', f.value); input.value = f.value; }
+                } else {
+                    input = h('input', { class: 'ict-input', type: f.type || 'text', 'aria-label': f.label });
+                    if (f.placeholder) input.setAttribute('placeholder', f.placeholder);
+                    if (f.value != null) { input.setAttribute('value', f.value); input.value = f.value; }
+                }
+                if (f.hint) body.appendChild(h('p', { class: 'wms-muted', text: f.hint }));
+                body.appendChild(mkField(f.label, input));
+                inputs[f.key] = input;
+            });
+            modal({ title: opts.title, body: body, danger: opts.danger, submit: function () {
+                var values = {}; var missing = null;
+                opts.fields.forEach(function (f) {
+                    var v = (inputs[f.key].value == null ? '' : String(inputs[f.key].value).trim());
+                    values[f.key] = v;
+                    if (f.required && !v) missing = f.label;
+                });
+                if (missing) return Promise.reject(new Error(missing + ' is required.'));
+                return opts.submit(values);
+            } });
+        }
+        // Active location codes for a dropdown (reuses the read side, no new call).
+        function loadActiveLocations(cb) {
+            api('/locations?withStock=false').then(function (d) {
+                cb((d.items || []).filter(function (l) { return l.status === 'Active'; })
+                    .map(function (l) { return { value: l.code, label: l.code + (l.kind ? (' · ' + l.kind) : '') }; }));
+            }, function () { cb([]); });
+        }
+        function btn(text, fn) { var b = h('button', { class: 'ict-btn', type: 'button', text: text }); b.addEventListener('click', fn); return b; }
+
+        // ── Locations (§8) ──
+        function mountLocations(container) {
+            var canEdit = can(state.caps, 'locations.edit');
+            var card = h('div', { class: 'ict-card' });
+            var bar = h('div', { class: 'wms-toolbar' });
+            var fStatus = h('select', { class: 'ict-input', 'aria-label': 'Status' });
+            fStatus.appendChild(h('option', { value: '', text: 'Status: all' }));
+            ['Active', 'Inactive'].forEach(function (s) { fStatus.appendChild(h('option', { value: s, text: s })); });
+            var fKind = h('select', { class: 'ict-input', 'aria-label': 'Type' });
+            fKind.appendChild(h('option', { value: '', text: 'Type: all' }));
+            LOCATION_TYPES_UI.forEach(function (k) { fKind.appendChild(h('option', { value: k, text: k })); });
+            bar.appendChild(fStatus); bar.appendChild(fKind);
+            if (canEdit) bar.appendChild(btn('New location', newLocation));
+            var host = h('div');
+            card.appendChild(bar); card.appendChild(host); container.appendChild(card);
+            function load() {
+                host.textContent = 'Loading…';
+                var qs = '/locations?withStock=true' + (fStatus.value ? ('&status=' + encodeURIComponent(fStatus.value)) : '') + (fKind.value ? ('&kind=' + encodeURIComponent(fKind.value)) : '');
+                api(qs).then(function (d) {
+                    var items = d.items || []; state._locations = items; host.textContent = '';
+                    host.appendChild(tbl([
+                        { key: 'code', label: 'Code' },
+                        { key: 'name', label: 'Name', render: function (r) { return r.name || '—'; } },
+                        { key: 'kind', label: 'Type' },
+                        { key: 'units', label: 'Units', align: 'right', render: function (r) { return fmtQty(r.units); } },
+                        { key: 'barcode', label: 'Barcode', render: function (r) { return r.barcode || 'not minted'; } },
+                        { key: 'status', label: 'Status' },
+                        { key: 'a', label: '', render: function (r) { return locActions(r, load); } }
+                    ], items, { empty: 'No locations exist yet.' }));
+                }, function (err) { host.textContent = ''; toast((err && err.message) || 'Could not load locations.', 'bad'); });
+            }
+            function locActions(r, refresh) {
+                var wrap = h('span');
+                wrap.appendChild(btn('Bin', function () { openBin(r); }));
+                if (r.barcode) wrap.appendChild(btn('Print', function () { printLocation(r); }));
+                if (canEdit) wrap.appendChild(btn(r.status === 'Active' ? 'Deactivate' : 'Activate', function () { toggleLocation(r, refresh); }));
+                return wrap;
+            }
+            function openBin(r) {
+                api('/locations/' + encodeURIComponent(r.code) + '/stock').then(function (d) {
+                    var body = h('div');
+                    body.appendChild(h('p', { class: 'wms-muted', text: r.code + ' · ' + (r.kind || '') + ' · ' + fmtQty(r.units) + ' units' }));
+                    body.appendChild(tbl([
+                        { key: 'skuKey', label: 'SKU' }, { key: 'productName', label: 'Product' },
+                        { key: 'bucket', label: 'Bucket' }, { key: 'qty', label: 'Qty', align: 'right', render: function (x) { return fmtQty(x.qty); } }
+                    ], d.items || [], { empty: 'This bin holds nothing.' }));
+                    modal({ title: 'Bin ' + r.code, body: body });
+                }, function (err) { toast((err && err.message) || 'Could not load that bin.', 'bad'); });
+            }
+            function printLocation(r) {
+                formModal({ title: 'Print location label', fields: [{ key: 'copies', label: 'Copies', type: 'number', value: '1' }, { key: 'reason', label: 'Reason', placeholder: 'optional' }], submit: function (v) {
+                    return api('/labels/print', { method: 'POST', body: { kind: 'location', code: r.code, barcodeValue: r.barcode, copies: Number(v.copies) || 1, reason: v.reason || null } }).then(function () { toast('Location label sent to the printer.'); });
+                } });
+            }
+            function toggleLocation(r, refresh) {
+                api('/locations/' + encodeURIComponent(r.code) + '/status', { method: 'PATCH', body: { status: r.status === 'Active' ? 'Inactive' : 'Active' } }).then(function (res) {
+                    toast((res.location && res.location.status) || 'Status updated.'); refresh();
+                }, function (err) { toast((err && err.message) || 'Could not change that status.', 'bad'); });
+            }
+            function newLocation() {
+                formModal({ title: 'New location', fields: [
+                    { key: 'code', label: 'Code', required: true },
+                    { key: 'name', label: 'Name' },
+                    { key: 'kind', label: 'Type', type: 'select', options: LOCATION_TYPES_UI.map(function (k) { return { value: k, label: k }; }), value: 'Storage' },
+                    { key: 'rack', label: 'Rack' }, { key: 'shelf', label: 'Shelf' }
+                ], submit: function (v) {
+                    return api('/locations', { method: 'POST', body: { code: v.code, name: v.name || null, kind: v.kind || 'Storage', rack: v.rack || null, shelf: v.shelf || null } }).then(function (res) {
+                        toast(res.created ? ('Created ' + res.location.code) : ('Location ' + res.location.code + ' already exists.')); load();
+                    });
+                } });
+            }
+            fStatus.addEventListener('change', load); fKind.addEventListener('change', load);
+            load();
+        }
+
+        // ── Receiving (§8.1) ──
+        function mountReceiving(container) {
+            var canRecv = can(state.caps, 'inward.receive');
+            var ref = { reload: function () {} };
+            var newBtn = btn('New session', function () {
+                formModal({ title: 'Open receiving session', fields: [
+                    { key: 'type', label: 'Inward type', type: 'select', required: true, options: INWARD_TYPES_UI.map(function (t) { return { value: t, label: t }; }), hint: 'A Purchase receipt names a PO; open one under Planning first. Returns are forced into QC hold.' },
+                    { key: 'location', label: 'Location code' },
+                    { key: 'poId', label: 'PO id (Purchase only)' },
+                    { key: 'notes', label: 'Notes' }
+                ], submit: function (v) {
+                    return api('/receiving', { method: 'POST', body: { type: v.type, location: v.location || null, poId: v.poId ? Number(v.poId) : null, notes: v.notes || null } }).then(function () { toast('Session opened.'); ref.reload(); });
+                } });
+            });
+            var handle = mountCursorList(container, {
+                path: '/receiving', empty: 'No receiving sessions yet.',
+                filters: [{ key: 'state', label: 'State', options: RCV_STATES_UI.map(function (s) { return { value: s, label: s }; }) }],
+                actions: canRecv ? [newBtn] : [],
+                cols: [
+                    { key: 'no', label: 'Session' },
+                    { key: 'type', label: 'Type' },
+                    { key: 'state', label: 'State' },
+                    { key: 'operator', label: 'By', render: function (r) { return r.operator || '—'; } },
+                    { key: 'createdAt', label: 'Opened', render: function (r) { return fmtDate(r.createdAt); } },
+                    { key: 'a', label: '', render: function (r) { return btn('Open', function () { openWorkspace(r); }); } }
+                ]
+            });
+            if (handle && handle.reload) ref.reload = handle.reload;
+            function openWorkspace(r) {
+                var body = h('div');
+                modal({ title: 'Receiving ' + r.no, body: body });
+                function paint() {
+                    return api('/receiving/' + r.id).then(function (view) {
+                        body.textContent = '';
+                        var s = view.session;
+                        body.appendChild(h('p', { class: 'wms-muted', text: s.no + ' · ' + s.type + ' · ' + s.state + (s.excessApprovedBy ? (' · excess approved by ' + s.excessApprovedBy) : '') }));
+                        var lines = view.lines || [];
+                        var live = canRecv && s.state === 'Open';
+                        body.appendChild(tbl([
+                            { key: 'skuKey', label: 'SKU' }, { key: 'productName', label: 'Product' },
+                            { key: 'expected', label: 'Exp', align: 'right' }, { key: 'received', label: 'Recd', align: 'right' },
+                            { key: 'damaged', label: 'Dmg', align: 'right' }, { key: 'status', label: 'Status' },
+                            { key: 'a', label: '', render: function (l) { if (!live) return '—'; return btn('Remove one', function () { api('/receiving/' + r.id + '/remove-one', { method: 'POST', body: { lineId: l.id } }).then(paint, function (e) { toast((e && e.message) || 'Removal failed.', 'bad'); }); }); } }
+                        ], lines, { empty: 'Nothing scanned yet.' }));
+                        if (!live) { state._receiving = view; return; }
+                        var bc = h('input', { class: 'ict-input', type: 'text', placeholder: 'Scan barcode…', 'aria-label': 'Barcode' });
+                        var dmk = h('input', { type: 'checkbox', 'aria-label': 'Damaged' });
+                        var scanWrap = h('div', { class: 'wms-toolbar' }, [bc, h('label', {}, [dmk, h('span', { text: ' damaged' })]), btn('Scan', function () {
+                            api('/receiving/' + r.id + '/scan', { method: 'POST', body: { barcode: (bc.value || '').trim(), damaged: !!dmk.checked } }).then(function (res) {
+                                if (res.duplicate) toast('That scan was already recorded.');
+                                else if (res.accepted === false) toast(res.result || 'Barcode not recognised.', 'bad');
+                                else toast('Booked (' + res.result + ').');
+                                paint();
+                            }, function (e) { toast((e && e.message) || 'Scan failed.', 'bad'); });
+                        })]);
+                        body.appendChild(scanWrap);
+                        if (can(state.caps, 'inward.approve_excess') && !s.excessApprovedBy && lines.some(function (l) { return l.status === 'Excess'; })) {
+                            body.appendChild(btn('Approve excess', function () { api('/receiving/' + r.id + '/approve-excess', { method: 'POST', body: {} }).then(function () { toast('Excess approved.'); paint(); }, function (e) { toast((e && e.message) || 'Approval failed.', 'bad'); }); }));
+                        }
+                        body.appendChild(btn('Confirm and book', function () {
+                            api('/receiving/' + r.id + '/confirm', { method: 'POST', body: {} }).then(function (res) { toast('Confirmed · ' + res.movements + ' movement(s).'); paint(); ref.reload(); }, function (e) { toast((e && e.message) || 'Confirm failed.', 'bad'); });
+                        }));
+                        state._receiving = view;
+                    });
+                }
+                paint();
+            }
+        }
+
+        // ── Returns QC (§8.2) ──
+        function mountQc(container) {
+            var canQc = can(state.caps, 'qc.decide');
+            var card = h('div', { class: 'ict-card' });
+            var strip = h('div', { class: 'wms-tabs', role: 'tablist' });
+            var panel = h('div', { class: 'wms-tabpanel' });
+            var tabs = [{ id: 'hold', label: 'QC hold' }, { id: 'damaged', label: 'Damaged' }];
+            var active = 'hold'; var btns = [];
+            function markActive() { btns.forEach(function (b) { b.setAttribute('class', 'wms-tab' + ((b._id === active) ? ' is-active' : '')); }); }
+            tabs.forEach(function (t) { var b = h('button', { class: 'wms-tab', type: 'button', role: 'tab', text: t.label }); b._id = t.id; b.addEventListener('click', function () { active = t.id; markActive(); render(); }); strip.appendChild(b); btns.push(b); });
+            card.appendChild(strip); card.appendChild(panel); container.appendChild(card);
+            function decideBtns(r) {
+                if (!canQc) return '—';
+                var wrap = h('span');
+                wrap.appendChild(btn('Pass', function () { formModal({ title: 'QC pass · ' + r.skuKey, fields: [{ key: 'putAway', label: 'Put-away Storage bin', type: 'select', required: true, options: state._storageLocs || [] }], submit: function (v) { return api('/qc/decide', { method: 'POST', body: { skuKey: r.skuKey, location: r.locationCode, decision: 'Pass', qty: r.qty, putAway: v.putAway } }).then(function () { toast('Passed to Sellable · ' + v.putAway + '.'); render(); }); } }); }));
+                wrap.appendChild(btn('Fail', function () { formModal({ title: 'QC fail · ' + r.skuKey, danger: true, fields: [{ key: 'notes', label: 'What is wrong', required: true }, { key: 'destination', label: 'Damaged bin', type: 'select', options: state._damagedLocs || [] }], submit: function (v) { return api('/qc/decide', { method: 'POST', body: { skuKey: r.skuKey, location: r.locationCode, decision: 'Fail', qty: r.qty, notes: v.notes, destination: v.destination || null } }).then(function () { toast('Failed into Damaged.'); render(); }); } }); }));
+                return wrap;
+            }
+            function render() {
+                panel.textContent = ''; panel.appendChild(h('div', { class: 'wms-empty', text: 'Loading…' }));
+                if (active === 'hold') {
+                    api('/qc/hold').then(function (d) {
+                        var items = d.items || []; state._qcHold = items; panel.textContent = '';
+                        panel.appendChild(tbl([
+                            { key: 'skuKey', label: 'SKU' }, { key: 'productName', label: 'Product' }, { key: 'size', label: 'Size', render: function (r) { return r.size || '—'; } },
+                            { key: 'locationCode', label: 'Bin' }, { key: 'qty', label: 'Qty', align: 'right', render: function (r) { return fmtQty(r.qty); } },
+                            { key: 'a', label: '', render: decideBtns }
+                        ], items, { empty: 'Nothing in QC hold — every return has been inspected.' }));
+                    }, function (e) { panel.textContent = ''; toast((e && e.message) || 'Could not load QC hold.', 'bad'); });
+                } else {
+                    if (canQc) panel.appendChild(h('div', { class: 'wms-toolbar' }, [btn('Report damage on a shelf', function () { formModal({ title: 'Report damage', danger: true, fields: [{ key: 'skuKey', label: 'SKU', required: true }, { key: 'location', label: 'Source Storage bin', type: 'select', required: true, options: state._storageLocs || [] }, { key: 'qty', label: 'Quantity', type: 'number', required: true }, { key: 'what', label: 'What is wrong', required: true }, { key: 'destination', label: 'Damaged bin', type: 'select', options: state._damagedLocs || [] }], submit: function (v) { return api('/qc/damage-found', { method: 'POST', body: { skuKey: v.skuKey, location: v.location, qty: Number(v.qty), what: v.what, destination: v.destination || null } }).then(function () { toast('Marked damaged.'); render(); }); } }); })]));
+                    api('/qc/damaged').then(function (d) {
+                        var items = d.items || []; state._qcDamaged = items; var host = h('div');
+                        host.appendChild(tbl([
+                            { key: 'skuKey', label: 'SKU' }, { key: 'productName', label: 'Product' }, { key: 'locationCode', label: 'Bin' },
+                            { key: 'qty', label: 'Qty', align: 'right', render: function (r) { return fmtQty(r.qty); } },
+                            { key: 'a', label: '', render: function (r) {
+                                if (!canQc) return '—'; var wrap = h('span');
+                                wrap.appendChild(btn('Write off', function () { formModal({ title: 'Write off · ' + r.skuKey, danger: true, fields: [{ key: 'qty', label: 'Quantity', type: 'number', required: true, value: String(r.qty) }, { key: 'reason', label: 'Reason', required: true }], submit: function (v) { return api('/qc/write-off', { method: 'POST', body: { skuKey: r.skuKey, location: r.locationCode, qty: Number(v.qty), reason: v.reason } }).then(function () { toast('Written off.'); render(); }); } }); }));
+                                wrap.appendChild(btn('Return to mfr', function () { formModal({ title: 'Return to manufacturer · ' + r.skuKey, fields: [{ key: 'qty', label: 'Quantity', type: 'number', required: true, value: String(r.qty) }, { key: 'reason', label: 'Reason', required: true }], submit: function (v) { return api('/qc/return-manufacturer', { method: 'POST', body: { skuKey: r.skuKey, location: r.locationCode, bucket: r.locationKind === 'Damaged' ? 'Damaged' : (r.bucket || 'Damaged'), qty: Number(v.qty), reason: v.reason } }).then(function () { toast('Returned to manufacturer.'); render(); }); } }); }));
+                                return wrap;
+                            } }
+                        ], items, { empty: 'No damaged stock recorded.' }));
+                        panel.appendChild(host);
+                    }, function (e) { panel.textContent = ''; toast((e && e.message) || 'Could not load damaged stock.', 'bad'); });
+                }
+                // Pre-load storage/damaged bin options for the modals (best-effort).
+                api('/locations?withStock=false&kind=Storage').then(function (d) { state._storageLocs = (d.items || []).filter(function (l) { return l.status === 'Active'; }).map(function (l) { return { value: l.code, label: l.code }; }); }, function () {});
+                api('/locations?withStock=false&kind=Damaged').then(function (d) { state._damagedLocs = (d.items || []).filter(function (l) { return l.status === 'Active'; }).map(function (l) { return { value: l.code, label: l.code }; }); }, function () {});
+            }
+            markActive(); render();
+        }
+
+        // ── Transfers (§8.3) ──
+        function mountTransfers(container) {
+            var card = h('div', { class: 'ict-card' });
+            card.appendChild(h('div', { class: 'wms-section-title', text: 'Bin transfer' }));
+            card.appendChild(h('p', { class: 'wms-muted', text: 'Move units between locations. The bucket is preserved — a transfer is a location change, never a quantity change.' }));
+            if (!can(state.caps, 'stock.transfer')) { card.appendChild(h('p', { class: 'wms-muted', text: 'Your WMS role may not move stock between locations.' })); container.appendChild(card); return; }
+            var fromSel = h('select', { class: 'ict-input', 'aria-label': 'From location' });
+            var toSel = h('select', { class: 'ict-input', 'aria-label': 'To location' });
+            var sku = h('input', { class: 'ict-input', type: 'text', placeholder: 'SKU', 'aria-label': 'SKU' });
+            var bucketSel = h('select', { class: 'ict-input', 'aria-label': 'Bucket' });
+            bucketSel.appendChild(h('option', { value: 'Sellable', text: 'Sellable' }));
+            bucketSel.appendChild(h('option', { value: 'QCHold', text: 'QC hold' }));
+            bucketSel.appendChild(h('option', { value: 'Damaged', text: 'Damaged' }));
+            var qtyIn = h('input', { class: 'ict-input', type: 'number', 'aria-label': 'Quantity' });
+            var reasonIn = h('input', { class: 'ict-input', type: 'text', placeholder: 'Reason (optional)', 'aria-label': 'Reason' });
+            var avail = h('p', { class: 'wms-muted', text: '' });
+            [['From', fromSel], ['To', toSel]].forEach(function (p) { p[1].appendChild(h('option', { value: '', text: p[0] + ' location…' })); });
+            loadActiveLocations(function (opts) {
+                opts.forEach(function (o) { fromSel.appendChild(h('option', { value: o.value, text: o.label })); toSel.appendChild(h('option', { value: o.value, text: o.label })); });
+            });
+            function refreshAvail() {
+                if (!fromSel.value || !sku.value) { avail.textContent = ''; return; }
+                api('/locations/' + encodeURIComponent(fromSel.value) + '/stock').then(function (d) {
+                    var match = (d.items || []).filter(function (x) { return x.skuKey === sku.value.trim().toLowerCase() && x.bucket === bucketSel.value; })[0];
+                    avail.textContent = match ? (match.qty + ' unit(s) of that SKU/bucket on ' + fromSel.value) : 'No such SKU/bucket on ' + fromSel.value + '.';
+                }, function () { avail.textContent = ''; });
+            }
+            fromSel.addEventListener('change', refreshAvail); sku.addEventListener('change', refreshAvail); bucketSel.addEventListener('change', refreshAvail);
+            [mkField('From', fromSel), mkField('SKU', sku), mkField('Bucket', bucketSel), mkField('Quantity', qtyIn), mkField('To', toSel), mkField('Reason', reasonIn)].forEach(function (f) { card.appendChild(f); });
+            card.appendChild(avail);
+            card.appendChild(btn('Transfer', function () {
+                if (!fromSel.value || !toSel.value || !sku.value.trim() || !Number(qtyIn.value)) { toast('Fill from, to, SKU and quantity.', 'bad'); return; }
+                api('/transfers', { method: 'POST', body: { skuKey: sku.value.trim(), qty: Number(qtyIn.value), fromLocation: fromSel.value, toLocation: toSel.value, bucket: bucketSel.value, reason: reasonIn.value || null } }).then(function (res) {
+                    toast(res.replayed ? 'Already recorded (replayed).' : 'Transferred.');
+                    qtyIn.value = ''; refreshAvail();
+                }, function (e) { toast((e && e.message) || 'Transfer failed.', 'bad'); });
+            }));
+            container.appendChild(card);
+        }
+
+        // ── Adjustments (§8.4) ──
+        function mountAdjustments(container) {
+            var canReq = can(state.caps, 'adjustment.request');
+            var canApprove = can(state.caps, 'adjustment.approve');
+            var ref = { reload: function () {} };
+            var newBtn = btn('New request', function () {
+                formModal({ title: 'Raise adjustment', fields: [
+                    { key: 'skuKey', label: 'SKU', required: true },
+                    { key: 'location', label: 'Location code', required: true },
+                    { key: 'bucket', label: 'Bucket', type: 'select', required: true, options: [{ value: 'Sellable', label: 'Sellable' }, { value: 'QCHold', label: 'QC hold' }, { value: 'Damaged', label: 'Damaged' }, { value: 'Packing', label: 'Packing' }] },
+                    { key: 'systemQty', label: 'System quantity', type: 'number', required: true },
+                    { key: 'countedQty', label: 'Counted quantity', type: 'number', required: true },
+                    { key: 'reason', label: 'Reason', type: 'select', required: true, options: (state._adjReasons || ['Physical count discrepancy']).map(function (x) { return { value: x, label: x }; }) },
+                    { key: 'remarks', label: 'Remarks' }
+                ], submit: function (v) {
+                    return api('/adjustments', { method: 'POST', body: { skuKey: v.skuKey, location: v.location, bucket: v.bucket, systemQty: Number(v.systemQty), countedQty: Number(v.countedQty), reason: v.reason, remarks: v.remarks || null } }).then(function () { toast('Request queued for approval.'); ref.reload(); });
+                } });
+            });
+            var handle = mountCursorList(container, {
+                path: '/adjustments', empty: 'No adjustments requested.',
+                filters: [{ key: 'state', label: 'State', options: [{ value: 'Pending', label: 'Pending' }, { value: 'Approved', label: 'Approved' }, { value: 'Rejected', label: 'Rejected' }] }],
+                actions: canReq ? [newBtn] : [],
+                cols: [
+                    { key: 'no', label: 'Ref' }, { key: 'skuKey', label: 'SKU' }, { key: 'bucket', label: 'Bucket' },
+                    { key: 'systemQty', label: 'System', align: 'right' }, { key: 'countedQty', label: 'Counted', align: 'right' },
+                    { key: 'delta', label: 'Δ', align: 'right', render: function (r) { return r.delta == null ? '—' : (r.delta > 0 ? '+' : '') + r.delta; } },
+                    { key: 'state', label: 'State' }, { key: 'requestedBy', label: 'By', render: function (r) { return r.requestedBy || '—'; } },
+                    { key: 'a', label: '', render: function (r) {
+                        if (r.state !== 'Pending' || !canApprove) return '—';
+                        var wrap = h('span');
+                        wrap.appendChild(btn('Approve', function () { api('/adjustments/' + r.id + '/approve', { method: 'POST', body: {} }).then(function () { toast('Approved · stock corrected.'); ref.reload(); }, function (e) { toast((e && e.message) || 'Approval failed.', 'bad'); }); }));
+                        wrap.appendChild(btn('Reject', function () { formModal({ title: 'Reject ' + r.no, danger: true, fields: [{ key: 'reason', label: 'Reason', required: true }], submit: function (v) { return api('/adjustments/' + r.id + '/reject', { method: 'POST', body: { reason: v.reason } }).then(function () { toast('Rejected.'); ref.reload(); }); } }); }));
+                        return wrap;
+                    } }
+                ]
+            });
+            if (handle && handle.reload) ref.reload = handle.reload;
+            api('/adjustments?limit=1').then(function (d) { if (d.reasons) state._adjReasons = d.reasons; }, function () {});
+        }
+
+        // ── Purchase orders (§11.3) ──
+        function mountPurchaseOrders(container) {
+            var canPo = can(state.caps, 'po.edit');
+            var ref = { reload: function () {} };
+            var newBtn = btn('New PO', function () {
+                loadActiveManufacturers(function (opts) {
+                    formModal({ title: 'New purchase order', fields: [
+                        { key: 'manufacturerId', label: 'Manufacturer', type: 'select', options: opts },
+                        { key: 'expectedDate', label: 'Expected date (YYYY-MM-DD)' },
+                        { key: 'skuKey', label: 'Line SKU', required: true },
+                        { key: 'ordered', label: 'Ordered qty', type: 'number', required: true },
+                        { key: 'state', label: 'State', type: 'select', options: PO_STATES_UI.map(function (s) { return { value: s, label: s }; }), value: 'Draft' },
+                        { key: 'notes', label: 'Notes' }
+                    ], submit: function (v) {
+                        return api('/purchase-orders', { method: 'POST', body: { manufacturerId: v.manufacturerId ? Number(v.manufacturerId) : null, expectedDate: v.expectedDate || null, state: v.state || 'Draft', notes: v.notes || null, lines: [{ skuKey: v.skuKey, ordered: Number(v.ordered) }] } }).then(function () { toast('PO created.'); ref.reload(); });
+                    } });
+                });
+            });
+            var handle = mountCursorList(container, {
+                path: '/purchase-orders', empty: 'No purchase orders yet.',
+                filters: [{ key: 'state', label: 'State', options: PO_STATES_UI.map(function (s) { return { value: s, label: s }; }) }],
+                actions: canPo ? [newBtn] : [],
+                cols: [
+                    { key: 'no', label: 'PO' }, { key: 'state', label: 'State' },
+                    { key: 'expectedDate', label: 'Expected', render: function (r) { return r.expectedDate ? fmtDate(r.expectedDate) : '—'; } },
+                    { key: 'createdBy', label: 'By', render: function (r) { return r.createdBy || '—'; } },
+                    { key: 'createdAt', label: 'Raised', render: function (r) { return fmtDate(r.createdAt); } },
+                    { key: 'a', label: '', render: function (r) { return btn('Open', function () { openPo(r, canPo, ref.reload); }); } }
+                ]
+            });
+            if (handle && handle.reload) ref.reload = handle.reload;
+            function openPo(r, editable, afterChange) {
+                api('/purchase-orders/' + r.id).then(function (view) {
+                    var body = h('div');
+                    body.appendChild(h('p', { class: 'wms-muted', text: view.po.no + ' · ' + view.po.state + (view.po.expectedDate ? (' · expected ' + fmtDate(view.po.expectedDate)) : '') }));
+                    body.appendChild(tbl([{ key: 'skuKey', label: 'SKU' }, { key: 'productName', label: 'Product' }, { key: 'ordered', label: 'Ordered', align: 'right' }, { key: 'received', label: 'Received', align: 'right' }, { key: 'damaged', label: 'Damaged', align: 'right' }], view.lines || [], { empty: 'No lines.' }));
+                    if (editable) {
+                        var sel = h('select', { class: 'ict-input', 'aria-label': 'New state' });
+                        PO_STATES_UI.forEach(function (s) { var o = h('option', { value: s, text: s }); if (s === view.po.state) { sel.setAttribute('value', s); sel.value = s; } sel.appendChild(o); });
+                        body.appendChild(mkField('Move to state', sel));
+                        body.appendChild(btn('Set state', function () { api('/purchase-orders/' + r.id + '/state', { method: 'POST', body: { state: sel.value } }).then(function () { toast('State updated.'); if (afterChange) afterChange(); }, function (e) { toast((e && e.message) || 'State change failed.', 'bad'); }); }));
+                    }
+                    state._po = view;
+                    modal({ title: 'PO ' + view.po.no, body: body });
+                }, function (e) { toast((e && e.message) || 'Could not load that PO.', 'bad'); });
+            }
+        }
+        function loadActiveManufacturers(cb) {
+            api('/manufacturers').then(function (d) { cb((d.items || []).map(function (m) { return { value: String(m.id), label: m.name }; })); }, function () { cb([]); });
+        }
+
+        // ── Manufacturers (§11.4) ──
+        function mountManufacturers(container) {
+            var canPo = can(state.caps, 'po.edit');
+            var card = h('div', { class: 'ict-card' });
+            var bar = h('div', { class: 'wms-toolbar' });
+            if (canPo) bar.appendChild(btn('New manufacturer', function () {
+                formModal({ title: 'New manufacturer', fields: [{ key: 'name', label: 'Name', required: true }, { key: 'leadTimeDays', label: 'Lead time (days)', type: 'number' }, { key: 'moq', label: 'MOQ', type: 'number' }, { key: 'notes', label: 'Notes' }], submit: function (v) { return api('/manufacturers', { method: 'POST', body: { name: v.name, leadTimeDays: v.leadTimeDays ? Number(v.leadTimeDays) : null, moq: v.moq ? Number(v.moq) : null, notes: v.notes || null } }).then(function () { toast('Manufacturer added.'); load(); }); } });
+            }));
+            var host = h('div'); card.appendChild(bar); card.appendChild(host); container.appendChild(card);
+            function load() {
+                host.textContent = 'Loading…';
+                api('/manufacturers').then(function (d) {
+                    var items = d.items || []; state._manufacturers = items; host.textContent = '';
+                    host.appendChild(tbl([
+                        { key: 'name', label: 'Name' }, { key: 'leadTimeDays', label: 'Lead (d)', align: 'right', render: function (r) { return r.leadTimeDays == null ? '—' : r.leadTimeDays; } },
+                        { key: 'moq', label: 'MOQ', align: 'right', render: function (r) { return r.moq == null ? '—' : r.moq; } },
+                        { key: 'received', label: 'Received', align: 'right', render: function (r) { return fmtQty(r.received); } },
+                        { key: 'damaged', label: 'Damaged', align: 'right', render: function (r) { return fmtQty(r.damaged); } },
+                        { key: 'defectRate', label: 'Defect', align: 'right', render: function (r) { return r.defectRate == null ? '—' : (Math.round(r.defectRate * 1000) / 10) + '%'; } },
+                        { key: 'status', label: 'Status' },
+                        { key: 'a', label: '', render: function (r) { if (!canPo) return '—'; return btn('Edit', function () {
+                            formModal({ title: 'Edit ' + r.name, fields: [{ key: 'leadTimeDays', label: 'Lead time (days)', type: 'number', value: r.leadTimeDays == null ? '' : String(r.leadTimeDays) }, { key: 'moq', label: 'MOQ', type: 'number', value: r.moq == null ? '' : String(r.moq) }, { key: 'status', label: 'Status', type: 'select', options: [{ value: 'Active', label: 'Active' }, { value: 'Inactive', label: 'Inactive' }] }, { key: 'notes', label: 'Notes' }], submit: function (v) { return api('/manufacturers/' + r.id, { method: 'PATCH', body: { leadTimeDays: v.leadTimeDays ? Number(v.leadTimeDays) : null, moq: v.moq ? Number(v.moq) : null, status: v.status || null, notes: v.notes || null } }).then(function () { toast('Manufacturer updated.'); load(); }); } });
+                        }); } }
+                    ], items, { empty: 'No manufacturers yet.' }));
+                }, function (e) { host.textContent = ''; toast((e && e.message) || 'Could not load manufacturers.', 'bad'); });
+            }
+            load();
+        }
+
+        // ── Demand events (§11.4) ──
+        function mountDemandEvents(container) {
+            var canFc = can(state.caps, 'forecast.edit');
+            var card = h('div', { class: 'ict-card' });
+            var bar = h('div', { class: 'wms-toolbar' });
+            if (canFc) bar.appendChild(btn('New event', function () {
+                formModal({ title: 'New demand event', fields: [{ key: 'name', label: 'Name', required: true }, { key: 'multiplier', label: 'Uplift factor', type: 'number', required: true, hint: 'e.g. 2 doubles expected demand in the window' }, { key: 'startsOn', label: 'Starts (YYYY-MM-DD)', required: true }, { key: 'endsOn', label: 'Ends (YYYY-MM-DD)', required: true }, { key: 'affectedSkuKeys', label: 'SKUs (comma-separated)' }], submit: function (v) { return api('/demand-events', { method: 'POST', body: { name: v.name, multiplier: Number(v.multiplier), startsOn: v.startsOn, endsOn: v.endsOn, affectedSkuKeys: v.affectedSkuKeys ? v.affectedSkuKeys.split(',').map(function (s) { return s.trim(); }).filter(Boolean) : [] } }).then(function () { toast('Event scheduled.'); load(); }); } });
+            }));
+            var host = h('div'); card.appendChild(bar); card.appendChild(host); container.appendChild(card);
+            function load() {
+                host.textContent = 'Loading…';
+                api('/demand-events').then(function (d) {
+                    var items = d.items || []; state._demandEvents = items; host.textContent = '';
+                    host.appendChild(tbl([
+                        { key: 'name', label: 'Event' }, { key: 'multiplier', label: 'Uplift', align: 'right', render: function (r) { return '×' + r.multiplier; } },
+                        { key: 'startsOn', label: 'From', render: function (r) { return r.startsOn ? fmtDate(r.startsOn) : '—'; } },
+                        { key: 'endsOn', label: 'To', render: function (r) { return r.endsOn ? fmtDate(r.endsOn) : '—'; } },
+                        { key: 'affectedSkuKeys', label: 'SKUs', render: function (r) { return (r.affectedSkuKeys || []).length ? r.affectedSkuKeys.join(', ') : 'all'; } },
+                        { key: 'state', label: 'State' },
+                        { key: 'a', label: '', render: function (r) { if (!canFc || r.state === 'Cancelled') return '—'; return btn('Cancel', function () { api('/demand-events/' + r.id + '/cancel', { method: 'POST', body: {} }).then(function () { toast('Event cancelled.'); load(); }, function (e) { toast((e && e.message) || 'Cancel failed.', 'bad'); }); }); } }
+                    ], items, { empty: 'No demand events.' }));
+                }, function (e) { host.textContent = ''; toast((e && e.message) || 'Could not load demand events.', 'bad'); });
+            }
+            load();
+        }
+
+        // ── Audit log (§14 Insight) ──
+        function mountAudit(container) {
+            mountCursorList(container, {
+                path: '/audit', empty: 'No audited actions yet.',
+                filters: [
+                    { key: 'entity', label: 'Entity', options: ['ledger', 'receiving', 'qc', 'transfer', 'adjustment', 'purchase_order', 'manufacturer', 'demand_event', 'location', 'count'].map(function (x) { return { value: x, label: x }; }) }
+                ],
+                cols: [
+                    { key: 'at', label: 'When', render: function (r) { return fmtDate(r.at); } },
+                    { key: 'actor', label: 'Actor' }, { key: 'role', label: 'Role', render: function (r) { return r.role || '—'; } },
+                    { key: 'action', label: 'Action' }, { key: 'entity', label: 'Entity', render: function (r) { return r.entity || '—'; } },
+                    { key: 'entityKey', label: 'Ref', render: function (r) { return r.entityKey || '—'; } },
+                    { key: 'detail', label: 'Detail', render: function (r) { if (!r.detail) return '—'; return typeof r.detail === 'string' ? r.detail : JSON.stringify(r.detail); } }
+                ]
+            });
+        }
+
         var SCREENS = {
             counts: mountCounts,
             dashboard: mountDashboard,
@@ -970,7 +1434,16 @@
             exchanges: mountExchanges,
             forecast: mountForecast,
             reports: mountReports,
-            config: mountSettings
+            config: mountSettings,
+            locations: mountLocations,
+            receiving: mountReceiving,
+            qc: mountQc,
+            transfers: mountTransfers,
+            adjustments: mountAdjustments,
+            'purchase-orders': mountPurchaseOrders,
+            manufacturers: mountManufacturers,
+            'demand-events': mountDemandEvents,
+            audit: mountAudit
         };
 
         function renderRoute(id) {
