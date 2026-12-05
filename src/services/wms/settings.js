@@ -28,10 +28,14 @@ const DEFAULTS = Object.freeze({
     lead_time_days: 8,
     review_days: 7,
     safety_z: 1.65,
-    sigma_window_days: 60
+    sigma_window_days: 60,
+    // Phase 6 packing gates (§18). require_video drives the §9.4 completion
+    // gate; count_mode defers reservations while a physical count runs.
+    require_video: true,
+    count_mode: false
 });
 
-const BOOLEAN_KEYS = new Set(['wms_ledger_enabled', 'wms_mirror_enabled']);
+const BOOLEAN_KEYS = new Set(['wms_ledger_enabled', 'wms_mirror_enabled', 'require_video', 'count_mode']);
 
 let cache = { at: 0, values: null };
 

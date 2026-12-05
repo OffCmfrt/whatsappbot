@@ -25,10 +25,14 @@ const path = require('path');
 
 // Ordered: the Phase 1 ledger foundation first (it owns wms_locations,
 // wms_movements and the append-only trigger), then Phase 5 warehouse tables
-// that carry foreign keys into manual_inventory and wms_purchase_orders.
+// that carry foreign keys into manual_inventory and wms_purchase_orders, then
+// Phase 6 packing/video/exception tables that reference wms_locations and the
+// Phase 5 receiving tables. Order matters only for foreign keys; every file is
+// individually idempotent so a re-run of any one is harmless.
 const SQL_FILES = [
     path.join(__dirname, 'add_wms_ledger.sql'),
-    path.join(__dirname, 'add_wms_phase5.sql')
+    path.join(__dirname, 'add_wms_phase5.sql'),
+    path.join(__dirname, 'add_wms_phase6.sql')
 ];
 // Backwards-compatible single-file handle (the Phase 1 baseline document and a
 // couple of tests reference the ledger file by name).
