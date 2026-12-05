@@ -236,13 +236,50 @@ test('an unimplemented route shows "not available yet" and never fake data (§14
     assert.match(main.children[0].children.map((c) => c.textContent).join(' '), /not available yet|later WMS phase/i);
 });
 
-test('barcode labels report the Phase 2 UI gap honestly, not as operational (F)', () => {
+test('barcode labels renders the §14 three tabs and prints through the existing APIs (Phase 2 UI closeout)', async () => {
     const dom = makeDom(['wmsSidebar', 'wmsMain']);
-    const shell = Wms.createWms({ document: dom, location: { hash: '' }, fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ success: true }) }) });
+    const urls = [];
+    const R = (b) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(b) });
+    const shell = Wms.createWms({
+        document: dom, location: { hash: '' }, storage: { getItem: () => 'tok' },
+        fetch: (url) => {
+            urls.push(url);
+            if (/\/skus\?limit=50/.test(url)) return R({ success: true, items: [{ skuKey: 'o197-black-m', productName: 'O197', size: 'M' }] });
+            if (/\/skus\/[^/]+\/barcode/.test(url)) return R({ success: true, active: { value: 'OFC0000000420' }, history: [{ value: 'OFC0000000420', status: 'Active' }] });
+            if (/\/labels\/prints/.test(url)) return R({ success: true, prints: [{ id: 9, at: new Date().toISOString(), actor: 'sam', kind: 'sku', sku_key: 'o197-black-m', barcode_value: 'OFC0000000420', copies: 2, reason: 'reprint' }] });
+            if (/\/locations/.test(url)) return R({ success: true, items: [{ code: 'R01-S01', name: 'Rack 1', kind: 'Storage', barcode: 'LOC-R01-S01' }, { code: 'PACK-1', name: 'Pack', kind: 'Working', barcode: null }] });
+            if (/\/labels\/print/.test(url)) return R({ success: true, kind: 'sku', zpl: '^XA^XZ' });
+            return R({ success: true });
+        }
+    });
     shell.state.caps = ['labels.print'];
     shell.renderRoute('labels');
+    await flush(); await flush();
     const main = dom.getElementById('wmsMain');
-    assert.match(main.children[0].children.map((c) => c.textContent).join(' '), /Phase 2 UI closeout/i);
+    // Exactly the three plan tabs, in order — not an unavailable placeholder.
+    assert.deepEqual(textOf(main, /\bwms-tab\b/), ['SKU labels', 'Location labels', 'Print log']);
+    assert.ok(!/Phase 2 UI closeout/i.test((function w(n) { return (n._text || '') + (n.children || []).map(w).join(' '); })(main)), 'the gap message is gone (§F closeout)');
+    // Tab 1 loads real SKUs through the shared api().
+    assert.ok(urls.some((u) => /\/skus\?limit=50/.test(u)) && find(main, (n) => n.textContent === 'o197-black-m'), 'SKU labels tab lists real SKUs');
+    // Location tab: existing locations only; one without a barcode cannot be printed.
+    find(main, (n) => n.attrs && n.attrs['data-tab'] === 'location').fire('click');
+    await flush(); await flush();
+    assert.ok(urls.some((u) => /\/locations/.test(u)) && find(dom.getElementById('wmsMain'), (n) => n.textContent === 'R01-S01'), 'location labels reuse existing locations');
+    // Print log tab reads /labels/prints and surfaces the recorded reason.
+    find(dom.getElementById('wmsMain'), (n) => n.attrs && n.attrs['data-tab'] === 'history').fire('click');
+    await flush(); await flush();
+    assert.ok(urls.some((u) => /\/labels\/prints\?limit=50/.test(u) && !/offset/i.test(u)), 'print log pages by limit, never OFFSET (§E)');
+    assert.equal(shell.state._labels.tab, 'history');
+    assert.ok(find(dom.getElementById('wmsMain'), (n) => n.textContent === 'reprint'), 'the reprint reason shows');
+});
+
+test('a role without labels.print cannot open the barcode labels screen (§D gate)', () => {
+    const dom = makeDom(['wmsSidebar', 'wmsMain']);
+    const shell = Wms.createWms({ document: dom, location: { hash: '' }, fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ success: true }) }) });
+    shell.state.caps = ['count.run']; // a receiver-like role WITHOUT labels.print
+    shell.renderRoute('labels');
+    const main = dom.getElementById('wmsMain');
+    assert.match(main.children[0].children.map((c) => c.textContent).join(' '), /cannot open this screen|role/i);
 });
 
 test('a permitted-less deep link is refused in the shell too (defence in depth, §17)', () => {

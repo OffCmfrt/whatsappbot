@@ -60,7 +60,7 @@
     var ROUTES = [
         { id: 'dashboard', label: 'Dashboard', group: 'Overview', gate: 'reports.view', implemented: true },
         { id: 'products', label: 'Products and SKUs', group: 'Catalogue', gate: 'catalog.view', implemented: true },
-        { id: 'labels', label: 'Barcode labels', group: 'Catalogue', gate: 'labels.print', implemented: false, note: 'phase2-ui-gap' },
+        { id: 'labels', label: 'Barcode labels', group: 'Catalogue', gate: 'labels.print', implemented: true },
         { id: 'receiving', label: 'Receiving', group: 'Warehouse', gate: 'inward.receive', implemented: false },
         { id: 'qc', label: 'Returns QC', group: 'Warehouse', gate: 'qc.decide', implemented: false },
         { id: 'locations', label: 'Locations', group: 'Warehouse', gate: 'any', implemented: false },
@@ -807,10 +807,165 @@
             });
         }
 
+        // ── Barcode labels (§14 three tabs, plan §6) ───────────────────────
+        // SKU labels · location labels · print log + reprint reason. Every call
+        // goes through the shared api(); every print reuses the existing Phase 2
+        // backend (POST /skus/:key/barcode, POST /labels/print) and records a
+        // wms_label_prints row. No barcode minting logic is duplicated here and no
+        // location is created (that is Phase 5 Locations management) — location
+        // labels reuse an existing location's LOC- barcode only.
+        function mountLabels(container) {
+            var card = h('div', { class: 'ict-card' });
+            var TABS = [{ id: 'sku', label: 'SKU labels' }, { id: 'location', label: 'Location labels' }, { id: 'history', label: 'Print log' }];
+            var strip = h('div', { class: 'wms-tabs', role: 'tablist' });
+            var panel = h('div', { class: 'wms-tabpanel' });
+            var active = 'sku';
+            var btns = [];
+            function markActive() {
+                btns.forEach(function (b) { b.btn.setAttribute('class', 'wms-tab' + (b.id === active ? ' is-active' : '')); b.btn.setAttribute('aria-selected', String(b.id === active)); });
+            }
+            TABS.forEach(function (t) {
+                var b = h('button', { class: 'wms-tab', type: 'button', role: 'tab', text: t.label, 'data-tab': t.id });
+                b.addEventListener('click', function () { active = t.id; markActive(); renderPanel(); });
+                strip.appendChild(b); btns.push({ btn: b, id: t.id });
+            });
+            card.appendChild(strip);
+            card.appendChild(panel);
+            container.appendChild(card);
+
+            function renderPanel() {
+                panel.textContent = '';
+                if (active === 'sku') return loadSkuTab();
+                if (active === 'location') return loadLocationTab();
+                return loadHistoryTab();
+            }
+
+            function field(labelText, input) {
+                var wrap = h('div', { class: 'wms-field' });
+                wrap.appendChild(h('label', { text: labelText }));
+                wrap.appendChild(input);
+                return wrap;
+            }
+
+            // ── tab 1: SKU labels ──
+            function openSkuLabelModal(skuKey) {
+                api('/skus/' + encodeURIComponent(skuKey) + '/barcode').then(function (d) {
+                    var body = h('div');
+                    body.appendChild(h('p', { class: 'wms-muted', text: d.active ? ('Active label: ' + d.active.value) : 'No active label yet — printing mints the next OFC code.' }));
+                    if (d.history && d.history.length) body.appendChild(tbl([{ key: 'value', label: 'Barcode' }, { key: 'status', label: 'Status' }], d.history, { empty: 'None.' }));
+                    var copies = h('input', { type: 'number', class: 'ict-input', value: '1', 'aria-label': 'Copies' });
+                    var reason = h('input', { type: 'text', class: 'ict-input', placeholder: 'Reason (optional)', 'aria-label': 'Print reason' });
+                    body.appendChild(field('Copies', copies));
+                    body.appendChild(field('Reason', reason));
+                    modal({ title: 'Print SKU label', body: body, submit: function () {
+                        return api('/skus/' + encodeURIComponent(skuKey) + '/barcode', { method: 'POST', body: { copies: Number(copies.value) || 1, reason: (reason.value || '').trim() || null } }).then(function (r) {
+                            state._labels = Object.assign({}, state._labels, { lastZpl: r.zpl, lastMinted: r.minted });
+                            toast(r.minted ? 'New label minted and sent to the printer.' : 'Label sent to the printer.');
+                        });
+                    } });
+                }, function (err) { toast((err && err.message) || 'Could not load that label.', 'bad'); });
+            }
+            function loadSkuTab() {
+                var bar = h('div', { class: 'wms-toolbar' });
+                var input = h('input', { type: 'search', class: 'ict-input', placeholder: 'Search SKU or product…', 'aria-label': 'Search SKUs' });
+                var go = h('button', { class: 'ict-btn', type: 'button', text: 'Search' });
+                bar.appendChild(input); bar.appendChild(go);
+                var host = h('div');
+                panel.appendChild(bar); panel.appendChild(host);
+                var COLS = [
+                    { key: 'skuKey', label: 'SKU' }, { key: 'productName', label: 'Product' }, { key: 'size', label: 'Size' },
+                    { key: 'print', label: '', render: function (r) { var b = h('button', { class: 'ict-btn', type: 'button', text: 'Print' }); b.addEventListener('click', function () { openSkuLabelModal(r.skuKey); }); return b; } }
+                ];
+                function load(term) {
+                    host.textContent = 'Loading…';
+                    return api('/skus?limit=50' + (term ? ('&search=' + encodeURIComponent(term)) : '')).then(function (d) {
+                        var items = d.items || [];
+                        state._labels = { tab: 'sku', skus: items };
+                        host.textContent = '';
+                        host.appendChild(tbl(COLS, items, { empty: 'No SKUs match that search.' }));
+                    }, function (err) { host.textContent = ''; toast((err && err.message) || 'Could not load SKUs.', 'bad'); });
+                }
+                go.addEventListener('click', function () { load((input.value || '').trim()); });
+                input.addEventListener('keydown', function (e) { if (e && e.key === 'Enter') load((input.value || '').trim()); });
+                return load('');
+            }
+
+            // ── tab 2: location labels (existing locations only) ──
+            function openLocationLabelModal(loc) {
+                var copies = h('input', { type: 'number', class: 'ict-input', value: '1', 'aria-label': 'Copies' });
+                var reason = h('input', { type: 'text', class: 'ict-input', placeholder: 'Reason (optional)', 'aria-label': 'Print reason' });
+                var body = h('div', {}, [h('p', { class: 'wms-muted', text: 'Location ' + loc.code + ' · ' + loc.barcode })]);
+                body.appendChild(field('Copies', copies));
+                body.appendChild(field('Reason', reason));
+                modal({ title: 'Print location label', body: body, submit: function () {
+                    return api('/labels/print', { method: 'POST', body: { kind: 'location', code: loc.code, barcodeValue: loc.barcode, copies: Number(copies.value) || 1, reason: (reason.value || '').trim() || null } }).then(function (r) {
+                        state._labels = Object.assign({}, state._labels, { lastZpl: r.zpl });
+                        toast('Location label sent to the printer.');
+                    });
+                } });
+            }
+            function loadLocationTab() {
+                var host = h('div'); host.textContent = 'Loading…'; panel.appendChild(host);
+                var COLS = [
+                    { key: 'code', label: 'Code' }, { key: 'name', label: 'Name' }, { key: 'kind', label: 'Type' },
+                    { key: 'barcode', label: 'Location barcode', render: function (r) { return r.barcode || 'not minted'; } },
+                    { key: 'print', label: '', render: function (r) {
+                        if (!r.barcode) return h('span', { class: 'wms-muted', text: '—' });
+                        var b = h('button', { class: 'ict-btn', type: 'button', text: 'Print' }); b.addEventListener('click', function () { openLocationLabelModal(r); }); return b;
+                    } }
+                ];
+                return api('/locations?withStock=false&limit=500').then(function (d) {
+                    var items = d.items || [];
+                    state._labels = { tab: 'location', locations: items };
+                    host.textContent = '';
+                    host.appendChild(tbl(COLS, items, { empty: 'No locations exist yet. Create them under Warehouse → Locations (a later phase).' }));
+                }, function (err) { host.textContent = ''; toast((err && err.message) || 'Could not load locations.', 'bad'); });
+            }
+
+            // ── tab 3: print log + reprint reason ──
+            function reprint(p) {
+                var reason = h('input', { type: 'text', class: 'ict-input', placeholder: 'Reprint reason', 'aria-label': 'Reprint reason' });
+                var body = h('div', {}, [h('p', { class: 'wms-muted', text: 'Reprint ' + (p.barcode_value || p.barcodeValue) + ' (' + (p.kind || 'sku') + ').' })]);
+                body.appendChild(field('Reason', reason));
+                modal({ title: 'Reprint label', body: body, submit: function () {
+                    var payload = { barcodeValue: p.barcode_value || p.barcodeValue, copies: 1, reason: (reason.value || '').trim() || 'reprint' };
+                    if ((p.kind || 'sku') === 'location') { payload.kind = 'location'; payload.code = p.sku_key || ''; }
+                    return api('/labels/print', { method: 'POST', body: payload }).then(function (r) {
+                        state._labels = Object.assign({}, state._labels, { lastZpl: r.zpl });
+                        toast('Label reprinted.');
+                        loadHistoryTab();
+                    });
+                } });
+            }
+            function loadHistoryTab() {
+                var host = h('div'); host.textContent = 'Loading…'; panel.appendChild(host);
+                var COLS = [
+                    { key: 'at', label: 'When', render: function (r) { return fmtAgo(r.at); } },
+                    { key: 'actor', label: 'Who' },
+                    { key: 'kind', label: 'Kind' },
+                    { key: 'skuKey', label: 'SKU', render: function (r) { return r.sku_key || r.skuKey || '—'; } },
+                    { key: 'barcode', label: 'Barcode', render: function (r) { return r.barcode_value || r.barcodeValue || '—'; } },
+                    { key: 'copies', label: 'Copies', align: 'right' },
+                    { key: 'reason', label: 'Reason', render: function (r) { return r.reason || '—'; } },
+                    { key: 'reprint', label: '', render: function (r) { var b = h('button', { class: 'ict-btn', type: 'button', text: 'Reprint' }); b.addEventListener('click', function () { reprint(r); }); return b; } }
+                ];
+                return api('/labels/prints?limit=50').then(function (d) {
+                    var prints = d.prints || [];
+                    state._labels = { tab: 'history', prints: prints };
+                    host.textContent = '';
+                    host.appendChild(tbl(COLS, prints, { empty: 'No labels have been printed yet.' }));
+                }, function (err) { host.textContent = ''; toast((err && err.message) || 'Could not load the print log.', 'bad'); });
+            }
+
+            markActive();
+            return renderPanel();
+        }
+
         var SCREENS = {
             counts: mountCounts,
             dashboard: mountDashboard,
             products: mountProducts,
+            labels: mountLabels,
             orders: mountOrders,
             exchanges: mountExchanges,
             forecast: mountForecast,

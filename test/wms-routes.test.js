@@ -372,3 +372,25 @@ test('health reports the API version the dashboard can pin against', async () =>
     assert.equal(res.status, 200);
     assert.equal(res.json.version, 'wms-phase1');
 });
+
+// ── Barcode labels closeout: the print log read route (§14 third tab) ──────
+
+test('the label print log is behind the token check', async () => {
+    const { status } = await call({ token: false }, 'GET', '/labels/prints');
+    assert.equal(status, 401);
+});
+
+test('the label print log is gated by labels.print and is read-only', async () => {
+    const prints = [{ id: 9, at: '2026-12-05T10:00:00Z', actor: 'sam', kind: 'sku', sku_key: 'o197-black-m', barcode_value: 'OFC0000000420', copies: 2, reason: 'reprint' }];
+    const seen = {};
+    const deps = { barcodesDb: { listPrints: async (pool, opts) => { Object.assign(seen, opts); return prints; } } };
+    // A viewer holds no labels.print → refused before any query runs.
+    const denied = await call({ operator: { wms_role: 'viewer' }, deps }, 'GET', '/labels/prints');
+    assert.equal(denied.status, 403);
+    // A receiver holds labels.print → returns the log, limit forwarded, no ledger gate.
+    const ok = await call({ operator: { wms_role: 'receiver' }, deps }, 'GET', '/labels/prints?limit=10');
+    assert.equal(ok.status, 200);
+    assert.equal(ok.json.success, true);
+    assert.deepEqual(ok.json.prints, prints);
+    assert.equal(seen.limit, '10', 'the limit is forwarded to barcodesDb.listPrints');
+});

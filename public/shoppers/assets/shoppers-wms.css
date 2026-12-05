@@ -213,6 +213,16 @@
 .wms-report-actions .ict-btn { font-family: Inter, sans-serif; font-size: .85rem; padding: .4rem .8rem; background: var(--wms-raised); color: var(--wms-text); border: 1px solid var(--wms-line); border-radius: 8px; cursor: pointer; }
 .wms-report-actions .ict-btn:hover { border-color: #fff; }
 
+/* Barcode labels three-tab screen (§14, plan §6) */
+.wms-tabs { display: flex; gap: .35rem; border-bottom: 1px solid var(--wms-line); margin-bottom: .9rem; flex-wrap: wrap; }
+.wms-tab { font-family: Inter, sans-serif; font-size: .86rem; padding: .5rem .9rem; background: transparent; color: var(--wms-muted); border: 1px solid transparent; border-bottom: none; border-radius: 8px 8px 0 0; cursor: pointer; }
+.wms-tab:hover { color: var(--wms-text); }
+.wms-tab.is-active { color: var(--wms-text); background: var(--wms-raised); border-color: var(--wms-line); font-weight: 600; }
+.wms-tabpanel { min-height: 3rem; }
+.wms-field { display: flex; flex-direction: column; gap: .2rem; margin: .5rem 0; }
+.wms-field label { font-size: .78rem; color: var(--wms-muted); }
+.wms-zpl { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .74rem; white-space: pre-wrap; word-break: break-all; background: var(--wms-raised); border: 1px solid var(--wms-line); border-radius: 8px; padding: .6rem; max-height: 14rem; overflow: auto; }
+
 /* print: hide chrome, expand tables, stamp footer (§16.3) */
 @media print {
     #wmsSidebar, #wmsToggle, .wms-toasts, .inv-header { display: none !important; }

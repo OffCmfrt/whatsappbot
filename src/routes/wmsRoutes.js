@@ -433,6 +433,18 @@ function createRouter(overrides = {}) {
         res.json({ success: true, ...(await deps.barcodesDb.resolveBarcode(deps.pool, req.params.value)) });
     }));
 
+    /**
+     * The label print log (§14 Barcode labels, third tab: "print log + reprint
+     * reason"). Read-only over wms_label_prints, reusing the existing
+     * barcodesDb.listPrints — no new table, no new auth, no stock write.
+     */
+    router.get('/labels/prints', wmsCan('labels.print'), asyncRoute(async (req, res) => {
+        const prints = await deps.barcodesDb.listPrints(deps.pool, {
+            limit: req.query.limit, skuKey: req.query.skuKey || null
+        });
+        res.json({ success: true, prints });
+    }));
+
     // ── locations ──────────────────────────────────────────────────────────
 
     router.get('/locations', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
