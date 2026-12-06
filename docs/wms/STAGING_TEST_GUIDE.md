@@ -273,7 +273,13 @@ Do not do this unless you are ready for the WMS number to become the live number
 1. Turn **both** flags back to `false` unless you completed step 12 on purpose.
 2. Re-run the whole WMS suite against your staging clone if you want the machine's
    opinion too:
-   `npm run test:wms` (add `WMS_TEST_DB_URL` to include the live-database tier).
+   - `npm run test:wms` — everything. The six database-backed files **skip** without
+     a test URL, so the honest count is 611 passed / 71 skipped.
+   - `npm run test:wms:live` — only the six database-backed files, and it needs
+     `WMS_TEST_DB_URL`. It writes fixture rows, so use a scratch schema or a staging
+     clone. The suite refuses to run if the URL is identical to `SUPABASE_DB_URL`, and
+     refuses a remote host it cannot compare against production unless you set
+     `WMS_TEST_DB_CONFIRM_NON_PROD=true`. With it set: 94 passed.
 
 ---
 
