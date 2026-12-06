@@ -613,6 +613,10 @@ test('settings screen displays the §18 values and production flags read-only (�
     assert.ok(find(main, (n) => n.textContent === '2'), 'the buffer value renders');
     assert.match(joined, /Production flags \(read-only\)/, 'flags are labelled read-only');
     assert.equal(find(main, (n) => n.tagName === 'input'), null, 'Phase 4 settings is display-only — no write fields (§H)');
-    assert.equal((allText.filter((t) => t === 'Off')).length, 2, 'both production flags show Off');
+    // Named, not counted: Phase 6 also displays the video gate, count mode and the
+    // supervisor-email switch, so a raw "exactly two Off" would break on intent.
+    // What must never change is that no flag on this screen claims production is live.
+    assert.equal(allText.filter((t) => t === 'WMS ledger enabled' || t === 'Shadow mirror enabled').length, 2, 'both production flags are listed');
+    assert.ok(!allText.includes('Enabled'), 'neither production flag reads Enabled — this build has not cut over (§H)');
 });
 

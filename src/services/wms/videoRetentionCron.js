@@ -36,13 +36,34 @@ const BATCH = 200;            // videos per tick; leftovers wait for the next ho
 let _scheduled = false;
 let _task = null;
 
-/** One purge pass. Exported so it can be run by hand, by a test or by an operator. */
-async function runOnce({ now = new Date(), pool = null, limit = BATCH, fetchImpl = null } = {}) {
-    const db = require('../../database/db');
-    const target = pool || db.pool;
+/**
+ * One purge pass. Exported so it can be run by hand, by a test or by an operator.
+ * `record: false` is for jobs.js, which writes the run ledger around its own call —
+ * the same tick must not be counted twice.
+ */
+async function runOnce({ now = new Date(), pool = null, limit = BATCH, fetchImpl = null, record = true } = {}) {
+    // Lazy on purpose: a caller that supplies its own pool must not load the app pool.
+    const target = pool || require('../../database/db').pool;
     const res = await videosDb.purgeExpired(target, { now, limit, fetchImpl, actor: 'scheduler' });
     if (res.purged || res.failed) {
         console.log(`[WMS VIDEO PURGE] purged ${res.purged}, failed ${res.failed}, skipped ${res.skipped} of ${res.scanned} due (${res.objects} objects).`);
+    }
+    if (record) {
+        // §22 wants the purge listed beside the other jobs. Its timer lives here (a
+        // second scheduler would only make the audit trail ambiguous), so it reports
+        // its own outcome into the shared run ledger.
+        try {
+            const jobs = require('./jobs');
+            await jobs.recordRun(target, {
+                job: 'video_purge', now,
+                status: res.failed ? 'warn' : 'ok',
+                detail: `Purged ${res.purged} video(s) (${res.objects} objects), skipped ${res.skipped}, `
+                    + `failed ${res.failed}, scanned ${res.scanned}.`,
+                counters: { purged: res.purged, failed: res.failed, skipped: res.skipped, objects: res.objects }
+            });
+        } catch (err) {
+            console.warn('⚠️ Could not record the WMS video purge run:', err.message);
+        }
     }
     return res;
 }

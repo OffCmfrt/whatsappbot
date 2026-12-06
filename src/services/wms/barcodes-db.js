@@ -262,6 +262,70 @@ async function listPrints(dbPool, { limit = 50, skuKey = null } = {}) {
     return res.rows || [];
 }
 
+/**
+ * §22 "Label queue check | daily | report units still carrying retired codes".
+ *
+ * A barcode replacement (§6.2) never deletes anything: the old code goes Retired
+ * and a new Active one is minted, but the physical units on the shelves still wear
+ * the printed label until someone re-labels them. replaceBarcode() reports that
+ * count for one SKU at the moment of replacement; this is the standing report, so
+ * a queue that was never printed is still visible weeks later.
+ *
+ * Two populations are reported, both derived from live balances (never from a
+ * queue table, so they cannot drift):
+ *   • needsReprint — a retired code is newer than nothing: stock exists and the
+ *     active label was minted at or after the retirement, so shelf units still
+ *     carry the retired code;
+ *   • unlabelled   — stock exists but the SKU has NO active label at all, which is
+ *     worse: those units cannot be scanned anywhere (§6.6.6).
+ * Read-only: it writes nothing and cannot mark anything printed.
+ */
+async function retiredCodeQueue(dbPool, { limit = 100 } = {}) {
+    const cap = Math.min(Math.max(Number(limit) || 100, 1), 500);
+    const client = await dbPool.connect();
+    try {
+        const res = await client.query(
+            `WITH stock AS (
+                SELECT sku_key, SUM(qty)::int AS units FROM wms_stock_balances GROUP BY sku_key
+             ), newest_retired AS (
+                SELECT DISTINCT ON (sku_key) sku_key, value, retired_at
+                  FROM wms_barcodes WHERE status = 'Retired'
+                 ORDER BY sku_key, retired_at DESC NULLS LAST, id DESC
+             )
+             SELECT nr.sku_key, nr.value AS retired_value, nr.retired_at,
+                    a.value AS active_value, s.units
+               FROM newest_retired nr
+               JOIN stock s ON s.sku_key = nr.sku_key AND s.units > 0
+               LEFT JOIN wms_barcodes a ON a.sku_key = nr.sku_key AND a.status = 'Active'
+              WHERE a.id IS NULL OR a.created_at >= nr.retired_at
+              ORDER BY s.units DESC, nr.sku_key
+              LIMIT $1`, [cap]
+        );
+        const unlabelled = await client.query(
+            `WITH stock AS (
+                SELECT sku_key, SUM(qty)::int AS units FROM wms_stock_balances GROUP BY sku_key
+             )
+             SELECT s.sku_key, s.units FROM stock s
+              WHERE s.units > 0
+                AND NOT EXISTS (SELECT 1 FROM wms_barcodes b
+                                 WHERE b.sku_key = s.sku_key AND b.status = 'Active')
+              ORDER BY s.units DESC LIMIT $1`, [cap]
+        );
+        const rows = (res.rows || []).map((r) => ({
+            skuKey: r.sku_key, retiredValue: r.value || r.retired_value, retiredAt: r.retired_at,
+            activeValue: r.active_value || null, units: Number(r.units) || 0
+        }));
+        const unlabelledRows = (unlabelled.rows || []).map((r) => ({ skuKey: r.sku_key, units: Number(r.units) || 0 }));
+        return {
+            needsReprint: rows.length,
+            unitsAffected: rows.reduce((n, r) => n + r.units, 0),
+            rows,
+            unlabelled: unlabelledRows.length,
+            unlabelledRows
+        };
+    } finally { client.release(); }
+}
+
 module.exports = {
     MAX_SEQUENCE,
     normaliseBarcodeInput,
@@ -271,5 +335,6 @@ module.exports = {
     replaceBarcode,
     resolveBarcode,
     recordPrint,
-    listPrints
+    listPrints,
+    retiredCodeQueue
 };

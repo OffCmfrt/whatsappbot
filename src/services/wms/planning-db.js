@@ -438,11 +438,49 @@ async function listPurchaseOrders(dbPool, { state = null, limit = 50, cursor = n
     } finally { client.release(); }
 }
 
+/**
+ * §22 "PO expected-date check | daily | flag overdue, feed the PO status report".
+ *
+ * Overdue is DERIVED, never stamped: a PO that arrives late is still the same row,
+ * and a stored flag would go stale the moment stock is received. The exclusion set
+ * is OPEN_PO_EXCLUDED_STATES — the very list the forecast uses to decide what
+ * counts as on order — so the report and the reorder maths can never disagree.
+ */
+async function overduePurchaseOrders(dbPool, { now = new Date(), limit = 100 } = {}) {
+    const cap = Math.min(Math.max(Number(limit) || 100, 1), 500);
+    const client = await dbPool.connect();
+    try {
+        const res = await client.query(
+            `SELECT p.id, p.no, p.state, p.expected_date, m.name AS manufacturer,
+                    COALESCE(SUM(GREATEST(l.ordered - l.received, 0)), 0)::int AS outstanding_units,
+                    (p.expected_date::date - $2::date)::int AS days_late
+               FROM wms_purchase_orders p
+               LEFT JOIN wms_manufacturers m ON m.id = p.manufacturer_id
+               LEFT JOIN wms_purchase_order_lines l ON l.po_id = p.id
+              WHERE p.expected_date IS NOT NULL
+                AND p.expected_date < $2::date
+                AND NOT (p.state = ANY($1::text[]))
+              GROUP BY p.id, p.no, p.state, p.expected_date, m.name
+              ORDER BY days_late DESC, p.no ASC
+              LIMIT $3`,
+            [OPEN_PO_EXCLUDED_STATES, now, cap]
+        );
+        const rows = (res.rows || []).map((r) => ({
+            id: Number(r.id), no: r.no, state: r.state,
+            manufacturer: r.manufacturer || null,
+            expectedDate: r.expected_date, daysLate: Number(r.days_late),
+            outstandingUnits: Number(r.outstanding_units)
+        }));
+        return { overdue: rows.length, rows };
+    } finally { client.release(); }
+}
+
 module.exports = {
     PO_STATES,
     listManufacturers, createManufacturer, updateManufacturer,
     upsertSkuPlanning,
     createDemandEvent, listDemandEvents, cancelDemandEvent,
     importSalesHistory, salesSeries, forecastRow, forecastRows, forecastRowCore,
-    createPurchaseOrder, getPurchaseOrder, setPurchaseOrderState, listPurchaseOrders
+    createPurchaseOrder, getPurchaseOrder, setPurchaseOrderState, listPurchaseOrders,
+    overduePurchaseOrders
 };

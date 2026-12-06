@@ -32,10 +32,15 @@ const DEFAULTS = Object.freeze({
     // Phase 6 packing gates (§18). require_video drives the §9.4 completion
     // gate; count_mode defers reservations while a physical count runs.
     require_video: true,
-    count_mode: false
+    count_mode: false,
+    // §9.6 asks for the supervisor's email as well as their PIN. hub_operators
+    // has no email column, so it is captured in the WMS-owned
+    // hub_operators.wms_contact_email. Off by default: approvals keep working on
+    // PIN alone until every supervisor has saved one, then it is switched on.
+    supervisor_email_required: false
 });
 
-const BOOLEAN_KEYS = new Set(['wms_ledger_enabled', 'wms_mirror_enabled', 'require_video', 'count_mode']);
+const BOOLEAN_KEYS = new Set(['wms_ledger_enabled', 'wms_mirror_enabled', 'require_video', 'count_mode', 'supervisor_email_required']);
 
 let cache = { at: 0, values: null };
 
@@ -63,6 +68,17 @@ function envOverride(key) {
 /** Force the next read to hit the database (used by tests and by saves). */
 function invalidateSettingsCache() {
     cache = { at: 0, values: null };
+}
+
+/**
+ * §22 health: is the settings read served from memory or from a fresh query?
+ * `warm` means a screen polling every few seconds is not costing one query per
+ * request; `cold` means the next read hits the database (first call after boot,
+ * or the TTL has expired). Reports the cache truthfully without forcing a query.
+ */
+function cacheState() {
+    if (!cache.values) return 'cold';
+    return Date.now() - cache.at < CACHE_TTL_MS ? 'warm' : 'stale';
 }
 
 async function loadSettings(dbPool, { fresh = false } = {}) {
@@ -175,5 +191,6 @@ module.exports = {
     isMirrorEnabled,
     setSetting,
     invalidateSettingsCache,
+    cacheState,
     toTyped
 };

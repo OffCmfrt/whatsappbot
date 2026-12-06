@@ -333,15 +333,13 @@
         function renderUnavailable(container, route) {
             // Honesty (§14/Phase 4 G): never a fake operational screen or made-up
             // numbers — a clear statement of what this screen will be and why it is
-            // not here yet.
+            // not here yet. Every §14 route is now implemented, so this renders only
+            // for a route a role cannot reach or one that was never registered.
             var title = route ? route.label : 'Screen';
-            var msg = (route && route.note === 'phase2-ui-gap')
-                ? 'Barcode labels: the label APIs are live, but the full three-tab screen is a Phase 2 UI closeout item and is not built yet.'
-                : title + ' is scheduled for a later WMS phase. It is not available yet — no data is shown here rather than a placeholder.';
             container.textContent = '';
             container.appendChild(h('div', { class: 'ict-card wms-unavailable' }, [
                 h('h3', { text: title }),
-                h('p', { class: 'wms-muted', text: msg })
+                h('p', { class: 'wms-muted', text: title + ' is not available yet on this build — no data is shown here rather than a placeholder.' })
             ]));
         }
 
@@ -801,14 +799,99 @@
                 body.appendChild(h('div', { class: 'wms-section-title', text: 'Production flags (read-only)' }));
                 var flags = [
                     { label: 'WMS ledger enabled', value: s.wms_ledger_enabled ? 'Enabled' : 'Off' },
-                    { label: 'Shadow mirror enabled', value: s.wms_mirror_enabled ? 'Enabled' : 'Off' }
+                    // Mirroring needs the ledger too; a mirror of an empty ledger is noise.
+                    { label: 'Shadow mirror enabled', value: (s.wms_mirror_enabled && s.wms_ledger_enabled) ? 'Enabled' : 'Off' },
+                    { label: 'Packing video required', value: s.require_video ? 'Required' : 'Optional' },
+                    { label: 'Count mode (defers reservations)', value: s.count_mode ? 'On' : 'Off' },
+                    { label: 'Supervisor email alongside PIN', value: s.supervisor_email_required ? 'Required' : 'Optional' }
                 ];
                 body.appendChild(tbl([{ key: 'label', label: 'Flag' }, { key: 'value', label: 'State' }], flags, {}));
-                body.appendChild(h('p', { class: 'wms-note', text: 'These are the live effective values. Editing settings and managing stations is a Phase 5 write.' }));
+                body.appendChild(h('p', { class: 'wms-note', text: 'Live effective values, including anything pinned by an environment variable. The two production flags are only ever turned on deliberately — this screen displays them, it does not flip them.' }));
                 state._settings = s;
+                mountJobsSection(body);
+                mountHealthSection(body);
             }, function (err) {
                 body.textContent = '';
                 toast((err && err.message) || 'Could not load settings.', 'bad');
+            });
+        }
+
+        // §22 jobs: what is scheduled, what it last found, and a Run button for the
+        // ones a person may run by hand. video_purge has no button and the API
+        // refuses it too — §10.3 forbids destroying footage on demand.
+        function mountJobsSection(host) {
+            host.appendChild(h('div', { class: 'wms-section-title', text: 'Scheduled jobs' }));
+            var box = h('div');
+            host.appendChild(box);
+            box.appendChild(h('div', { class: 'wms-empty', text: 'Loading job ledger…' }));
+
+            function load() {
+                api('/jobs').then(function (d) {
+                    box.textContent = '';
+                    box.appendChild(tbl([
+                        { key: 'title', label: 'Job', render: function (r) { return h('div', {}, [h('div', { text: r.title }), h('div', { class: 'wms-muted', text: r.cadence })]); } },
+                        { key: 'lastStatus', label: 'Last run', render: function (r) { return h('div', {}, [h('div', { text: r.lastStatus }), h('div', { class: 'wms-muted', text: r.lastRunAt ? fmtAgo(r.lastRunAt) + ' · ' + r.runs + ' run(s)' : 'has not run yet' })]); } },
+                        { key: 'lastDetail', label: 'What it found', render: function (r) { return h('span', { class: 'wms-muted', text: r.lastError || r.lastDetail || '—' }); } },
+                        { key: 'act', label: '', align: 'right', render: function (r) { return runJobButton(r, load); } }
+                    ], d.jobs || [], { empty: 'No jobs reported yet — the schedule records its first run within a few minutes of boot.' }));
+                }, function (err) {
+                    box.textContent = '';
+                    box.appendChild(h('div', { class: 'wms-empty', text: (err && err.message) || 'Job ledger unavailable.' }));
+                });
+            }
+            load();
+        }
+
+        function runJobButton(job, reload) {
+            var btn = h('button', { class: 'ict-btn', type: 'button', text: 'Run now' });
+            if (job.manuallyRunnable === false) {
+                btn.disabled = true;
+                btn.textContent = 'Schedule only';
+                btn.title = 'Deleting footage may never be triggered by a person (§10.3).';
+                return btn;
+            }
+            btn.addEventListener('click', function () {
+                btn.disabled = true;
+                btn.textContent = 'Running…';
+                api('/jobs/' + encodeURIComponent(job.job) + '/run', { method: 'POST', body: {} }).then(function (res) {
+                    var out = res.job || {};
+                    toast(out.title + ': ' + (out.detail || out.status), out.status === 'error' ? 'bad' : 'ok');
+                    reload();
+                }, function (err) {
+                    btn.disabled = false;
+                    btn.textContent = 'Run now';
+                    toast((err && err.message) || 'Job failed.', 'bad');
+                });
+            });
+            return btn;
+        }
+
+        // §22 health payload, read from the same place /wms/health answers so the
+        // hub and a curl against the endpoint can never disagree. R2 honesty first:
+        // on the mock backend it says so, it never claims a real bucket verified.
+        function mountHealthSection(host) {
+            host.appendChild(h('div', { class: 'wms-section-title', text: 'System health' }));
+            var box = h('div');
+            host.appendChild(box);
+            box.appendChild(h('div', { class: 'wms-empty', text: 'Checking…' }));
+            api('/health').then(function (d) {
+                var rows = [
+                    { label: 'Database', value: d.db },
+                    { label: 'Video storage (R2)', value: d.r2 + (d.storage && d.storage.backend === 'mock' ? ' — mock backend, not verified against real bytes' : '') },
+                    { label: 'Settings cache', value: d.cache },
+                    { label: 'Last reconcile', value: d.lastReconcile ? fmtAgo(d.lastReconcile) + ' (' + (d.reconcileStatus || '—') + ')' : 'never run' },
+                    { label: 'Balance imbalances', value: String(d.imbalances) },
+                    { label: 'Stalled uploads', value: String(d.failedUploads) },
+                    { label: 'Idle sessions', value: String(d.idleSessions) },
+                    { label: 'Overdue POs', value: String(d.overduePos) },
+                    { label: 'Label reprint queue', value: String(d.labelQueue) },
+                    { label: 'Overall', value: d.ok ? 'ok' : (d.failingJobs || []).length ? 'jobs failing: ' + d.failingJobs.join(', ') : 'attention' }
+                ];
+                box.textContent = '';
+                box.appendChild(tbl([{ key: 'label', label: 'Check' }, { key: 'value', label: 'Status' }], rows, {}));
+            }, function (err) {
+                box.textContent = '';
+                box.appendChild(h('div', { class: 'wms-empty', text: (err && err.message) || 'Health check failed.' }));
             });
         }
 
@@ -1844,9 +1927,10 @@
                     { key: 'resolution', label: 'Decision', type: 'select', required: true, options: opts },
                     { key: 'note', label: 'Decision note' },
                     { key: 'supervisorUsername', label: 'Supervisor username', required: true, hint: 'Four-eyes: this must be YOU, and never the person who raised it.' },
-                    { key: 'supervisorSecret', label: 'Supervisor password', type: 'password', required: true, hint: 'Checked against your Hub credential. Never stored or logged.' }
+                    { key: 'supervisorSecret', label: 'Supervisor PIN', type: 'password', required: true, hint: 'Your approval PIN (Users screen → Set approval PIN). Until you have set one, your Hub password is accepted. Never stored or logged.' },
+                    { key: 'supervisorEmail', label: 'Supervisor email', type: 'email', hint: 'Saved with the approval (§9.6). Optional until the “Supervisor email alongside PIN” flag is on.' }
                 ], submit: function (v) {
-                    return api('/exceptions/' + r.id + '/resolve', { method: 'POST', body: { resolution: v.resolution, note: v.note || null, supervisorUsername: v.supervisorUsername, supervisorSecret: v.supervisorSecret } })
+                    return api('/exceptions/' + r.id + '/resolve', { method: 'POST', body: { resolution: v.resolution, note: v.note || null, supervisorUsername: v.supervisorUsername, supervisorSecret: v.supervisorSecret, supervisorEmail: v.supervisorEmail || null } })
                         .then(function (d) { toast(d.exception.status === 'Aborted' ? 'Aborted — units returned to their exact shelves.' : ('Resolved: ' + d.exception.status)); refresh.reload(); });
                 } });
             }
@@ -1951,7 +2035,7 @@
 
         // ── Users and roles (§17) — the SAME hub_operators roster ──────────
         function mountUsers(container) {
-            var lead = h('div', { class: 'wms-note', text: 'These are the existing Hub operator accounts. WMS does not create a second login — it only assigns a WMS role and an access state. Changing either takes effect on the operator’s next request.' });
+            var lead = h('div', { class: 'wms-note', text: 'These are the existing Hub operator accounts. WMS does not create a second login — it only assigns a WMS role and an access state. Changing either takes effect on the operator’s next request. The approval PIN is a second factor for four-eyes approvals only: it never replaces the Hub password for signing in.' });
             container.appendChild(lead);
             var card = h('div', { class: 'ict-card' });
             var host = h('div');
@@ -1970,15 +2054,35 @@
                         { key: 'role', label: 'WMS role', render: function (r) { return r.role + (r.roleLabel ? (' · ' + r.roleLabel) : ''); } },
                         { key: 'status', label: 'WMS access' },
                         { key: 'isActive', label: 'Hub account', render: function (r) { return r.isActive === false ? 'disabled' : 'enabled'; } },
+                        // §9.6: a supervisor approves with a PIN of their own, and the
+                        // email is the second half of that attestation. Both are shown
+                        // for everyone; only the operator themselves can set them.
+                        { key: 'pin', label: 'Approval', render: function (r) {
+                            return h('span', { class: 'wms-muted', text: (r.hasApprovalPin ? 'PIN set' : 'uses Hub password')
+                                + (r.contactEmail ? (' · ' + r.contactEmail) : ' · no email on file') });
+                        } },
                         { key: 'a', label: '', render: function (r) {
-                            if (!can(state.caps, 'users.manage')) return '—';
                             var wrap = h('span');
+                            if (d.me && r.username === d.me) wrap.appendChild(btn('Set approval PIN', function () { setPin(r, load); }));
+                            if (!can(state.caps, 'users.manage')) return wrap.childNodes.length ? wrap : '—';
                             wrap.appendChild(btn('Change role', function () { changeRole(r, load); }));
                             wrap.appendChild(btn(r.status === 'Active' ? 'Deactivate' : 'Reactivate', function () { changeStatus(r, load); }));
                             return wrap;
                         } }
                     ], items, { empty: 'No operators on the roster.' }));
                 }, function (err) { host.textContent = ''; toast((err && err.message) || 'Could not load the roster.', 'bad'); });
+            }
+            // Self-service only: the route ignores any name but yours, proves who you
+            // are with your current password or PIN, and never echoes a secret back.
+            function setPin(r, refresh) {
+                formModal({ title: 'Your approval credentials', fields: [
+                    { key: 'currentSecret', label: 'Current Hub password (or your PIN)', type: 'password', required: true, hint: 'Proves this is you. It is verified and then forgotten.' },
+                    { key: 'secret', label: 'New approval PIN', type: 'password', hint: '6–128 characters, and it must not be your Hub password. Once set, only this PIN can approve exceptions.' },
+                    { key: 'email', label: 'WMS contact email', type: 'email', hint: 'Stored on your operator record for the approval trail. Hub login does not read it.' }
+                ], submit: function (v) {
+                    return api('/users/pin', { method: 'POST', body: { currentSecret: v.currentSecret, secret: v.secret || null, email: v.email || null } })
+                        .then(function (res) { toast(res.pinChanged ? 'Approval PIN set. Use it for four-eyes approvals.' : 'Contact details saved.'); refresh(); });
+                } });
             }
             function changeRole(r, refresh) {
                 api('/roles').then(function (m) {

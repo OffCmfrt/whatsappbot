@@ -364,6 +364,7 @@ const supportMediaRetentionCron = require('./src/services/supportMediaRetentionC
 // WMS §22: hourly retention purge of expired packing footage (the only thing that
 // can destroy evidence — §10.3 deliberately ships no delete endpoint).
 const wmsVideoRetentionCron = require('./src/services/wms/videoRetentionCron');
+const wmsJobsCron = require('./src/services/wms/wmsJobsCron');
 // Cancelled Shopify orders → Zoho invoice voids. Shopify never subscribed
 // orders/cancelled to /webhooks/zoho/orders/cancelled, so the webhook handler
 // on its own voids nothing; this sweep is the feed that actually works.
@@ -853,6 +854,12 @@ async function startServer() {
         supportMediaRetentionCron.init();
         // WMS video retention: hourly, expired-only, legal hold always wins.
         wmsVideoRetentionCron.init();
+        // The rest of the plan's §22 schedule: nightly reconcile, the mirror tick,
+        // the idle-session sweep, the PO date check, stalled-upload detection and the
+        // daily label queue. Each one no-ops quietly until its tables exist, and the
+        // manual_inventory mirror additionally needs BOTH write flags on, so this is
+        // inert on a database that has not been cut over.
+        wmsJobsCron.init();
         // Gated on the variable zohoService actually reads (ZOHO_ORGANIZATION_ID).
         // Not ZOHO_ORG_ID — that one is set nowhere, which is why the duplicate
         // sweeper above has never fired in production.

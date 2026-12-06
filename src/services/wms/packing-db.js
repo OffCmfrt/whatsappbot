@@ -139,6 +139,58 @@ async function pollStation(dbPool, { stationId = null, stationCode = null, actor
     }).catch((err) => { throw toWmsError(err, 'Station poll failed'); });
 }
 
+/**
+ * §22 "Idle session sweep | every `idleMinutes` | mark Idle".
+ *
+ * pollStation only flips a session when the station still talks to us, so a tab
+ * that was closed, a machine that slept or a station that lost Wi-Fi would stay
+ * `Open` forever and hold Packing-bucket stock hostage. This is the schedule-side
+ * half of §9.3: it flips every `Open` session whose heartbeat went stale.
+ *
+ * It records the loss where the plan says a session's story is kept (§9.8 order
+ * events) and counts it for the health report. It deliberately does NOT invent a
+ * 15th exception type: §9.6 freezes EXC_TYPES at 14 and none of them describes a
+ * silent station, and an exception row would additionally claim a supervisor
+ * decision that nobody made. Packing resumes from the same session because the
+ * scan history is untouched.
+ */
+async function sweepIdleSessions(dbPool, { now = new Date(), limit = 50 } = {}) {
+    const s = await settings.loadSettings(dbPool);
+    const idleMinutes = Number(s.idle_minutes) || 10;
+    const cutoff = new Date(now.getTime() - idleMinutes * 60 * 1000);
+    const cap = Math.min(Math.max(Number(limit) || 50, 1), 200);
+    return withTransaction(dbPool, async (client) => {
+        const rows = (await client.query(
+            `SELECT id, order_ref, station_id, started_by, last_heartbeat_at, started_at
+               FROM wms_pack_sessions
+              WHERE status = 'Open'
+                AND COALESCE(last_heartbeat_at, started_at) < $1
+              ORDER BY COALESCE(last_heartbeat_at, started_at) ASC
+              LIMIT $2 FOR UPDATE`, [cutoff, cap])).rows || [];
+        const out = [];
+        for (const row of rows) {
+            await client.query("UPDATE wms_pack_sessions SET status = 'Idle', updated_at = $2 WHERE id = $1",
+                [Number(row.id), now]);
+            const last = row.last_heartbeat_at ? new Date(row.last_heartbeat_at) : new Date(row.started_at);
+            const silentMin = Math.max(0, Math.round((now.getTime() - last.getTime()) / 60000));
+            await client.query(
+                `INSERT INTO wms_order_events (order_ref, type, detail, actor) VALUES ($1,'Session idle',$2,'scheduler')`,
+                [row.order_ref, `No heartbeat for ${silentMin} min (idle limit ${idleMinutes} min)`]
+            );
+            await ledgerDb.writeAudit(client, {
+                actor: 'scheduler', action: 'wms.session.idle', entity: 'pack_session',
+                entityKey: String(row.order_ref), detail: JSON.stringify({ sessionId: Number(row.id), silentMinutes: silentMin })
+            });
+            out.push({
+                id: Number(row.id), orderRef: row.order_ref,
+                stationId: row.station_id == null ? null : Number(row.station_id),
+                packer: row.started_by || null, silentMinutes: silentMin
+            });
+        }
+        return { marked: out.length, idleMinutes, cutoff, sessions: out };
+    }).catch((err) => { throw toWmsError(err, 'Idle session sweep failed'); });
+}
+
 // ── session shape ────────────────────────────────────────────────────────────
 
 function publicSession(row) {
@@ -517,6 +569,7 @@ module.exports = {
     openStation,
     listStations,
     pollStation,
+    sweepIdleSessions,
     startSession,
     recordScan,
     acknowledgeScan,

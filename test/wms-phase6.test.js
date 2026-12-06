@@ -58,6 +58,10 @@ const videosDb = require('../src/services/wms/videos-db');
 const exceptionsDb = require('../src/services/wms/exceptions-db');
 const usersDb = require('../src/services/wms/users-db');
 const performanceDb = require('../src/services/wms/performance-db');
+const stepup = require('../src/services/wms/stepup');
+const mirror = require('../src/services/wms/mirror');
+const jobsSvc = require('../src/services/wms/jobs');
+const retentionCron = require('../src/services/wms/videoRetentionCron');
 const bcrypt = require('bcryptjs');
 
 let Pool; try { Pool = require('pg').Pool; } catch (_) { Pool = null; }
@@ -75,11 +79,12 @@ const T0 = Date.now();
 const at = (ms) => new Date(T0 + ms);
 const exec = (sql, params) => pool.query(sql, params);
 
-// This suite has to flip two GLOBAL settings so packing runs against the real
-// ledger instead of shadow mode. A shared disposable DB remembers whatever the
-// last run left behind, and wms-db-live asserts the shipped migration leaves the
-// production flags OFF — so the borrowed values are stashed and handed back.
-const STASH_KEYS = ['wms_ledger_enabled', 'require_video'];
+// This suite has to flip GLOBAL settings so packing runs against the real ledger
+// instead of shadow mode, and the §22/§9.6 sections below flip the mirror and the
+// supervisor-email flags. A shared disposable DB remembers whatever the last run
+// left behind, and wms-db-live asserts the shipped migration leaves the production
+// flags OFF — so the borrowed values are stashed and handed back.
+const STASH_KEYS = ['wms_ledger_enabled', 'require_video', 'wms_mirror_enabled', 'supervisor_email_required'];
 let stashed = null;
 async function stashFlags() {
     if (stashed) return;
@@ -667,7 +672,431 @@ test('lists: Exceptions and Videos return {rows, limit, nextCursor} and page wit
     assert.equal(rec.differences.length, 0, 'listing left no stock behind');
 });
 
+// ── §9.6/§19 supervisor provisioning, throttling and the email factor ───────
+// The three tests below own their own operators (PID-keyed, deleted at the end)
+// because p6sup deliberately has NO approval_pin_hash: every test above it proves
+// the password fallback, and giving p6sup a PIN would silently switch those over.
+const TEMP_OPERATORS = [];
+
+async function makeSupervisor({ role = 'packing_head', password = 'temp-pass-1', pin = null, email = null } = {}) {
+    await ensureFixtures();
+    TEMP_OPERATORS.push(`p6srv-${PID}-${TEMP_OPERATORS.length + 1}`);
+    const username = TEMP_OPERATORS[TEMP_OPERATORS.length - 1];
+    await exec(`INSERT INTO hub_operators (username, name, password_hash, is_active)
+                VALUES ($1,$2,$3,TRUE)
+                ON CONFLICT (username) DO UPDATE SET password_hash = EXCLUDED.password_hash, is_active = TRUE`,
+        [username, 'Temporary step-up subject', bcrypt.hashSync(password, 6)]);
+    await exec(`UPDATE hub_operators SET wms_role = $2, wms_status = 'Active', approval_pin_hash = $3,
+                approval_pin_set_at = NULL, wms_contact_email = $4 WHERE username = $1`,
+        [username, role, pin ? bcrypt.hashSync(pin, 6) : null, email]);
+    await exec('DELETE FROM wms_stepup_throttle WHERE username = $1', [username]);
+    return username;
+}
+
+/** A live session with an Open exception raised by someone else, for a supervisor to decide. */
+async function openExceptionFor() {
+    // Its own station, so a probe can never collide with the sessions ST-1 holds.
+    const ctx = await startPackContext({ units: 1, stationCode: `ST-STEP-${PID}-${TEMP_EXCEPTIONS++}` });
+    const raised = await exceptionsDb.raiseException(pool, {
+        orderRef: ctx.orderRef, sessionId: ctx.sessionId, type: 'Inventory shortage', note: 'step-up probe', actor: 'p6packer'
+    });
+    return { ctx, exceptionId: raised.exception.id };
+}
+let TEMP_EXCEPTIONS = 0;
+
+// The route's real step-up: the field it asks for is the field that is checked,
+// and the resolved value is the credential KIND recorded on the approval.
+const verifyStepUp = async (op, secret, { field = 'any' } = {}) => {
+    const pin = op && op.approval_pin_hash;
+    const password = op && op.password_hash;
+    const hash = field === 'pin' ? pin : (field === 'password' ? password : (pin || password));
+    if (!hash) return false;
+    try {
+        const match = await bcrypt.compare(String(secret || ''), hash);
+        if (!match) return false;
+        return field === 'pin' ? 'pin' : (field === 'password' ? 'password' : (pin ? 'pin' : 'password'));
+    } catch (_) { return false; }
+};
+
+test('supervisor PIN: self-service only, proven against the old credential, and it then outranks the password', { skip: SKIP }, async () => {
+    const sup = await makeSupervisor({ password: 'login-pass-1' });
+    const PIN = 'approve-7731';
+
+    // Too short (§19 says a PIN, not a password — but not four digits either).
+    await assert.rejects(() => usersDb.setApprovalCredential(pool, { username: sup, actor: sup, secret: '12345', currentSecret: 'login-pass-1' }),
+        (err) => err.code === 'WMS_PIN_TOO_SHORT' && err.status === 422);
+    // An admin may not choose someone else's approval secret. A secret another
+    // person set is not evidence that THIS person approved.
+    await assert.rejects(() => usersDb.setApprovalCredential(pool, { username: sup, actor: 'p6admin', secret: PIN, currentSecret: 'login-pass-1' }),
+        wmsError('WMS_PIN_SELF_ONLY'));
+    // Setting one requires proving the credential you already have.
+    await assert.rejects(() => usersDb.setApprovalCredential(pool, { username: sup, actor: sup, secret: PIN, currentSecret: 'not-my-password' }),
+        wmsError('WMS_BAD_CREDENTIALS'));
+    // And the new PIN may not simply be the login password again.
+    await assert.rejects(() => usersDb.setApprovalCredential(pool, { username: sup, actor: sup, secret: 'login-pass-1', currentSecret: 'login-pass-1' }),
+        wmsError('WMS_PIN_SAME_AS_PASSWORD'));
+    await assert.rejects(() => usersDb.setApprovalCredential(pool, { username: `ghost-${PID}`, actor: `ghost-${PID}`, secret: PIN, currentSecret: 'x' }),
+        wmsError('WMS_OPERATOR_NOT_FOUND'));
+
+    const saved = await usersDb.setApprovalCredential(pool, {
+        username: sup, actor: sup, secret: PIN, currentSecret: 'login-pass-1', email: '  Owner@OffComfrt.COM '
+    });
+    assert.equal(saved.pinChanged, true);
+    assert.equal(saved.operator.hasApprovalPin, true);
+    assert.equal(saved.operator.contactEmail, 'owner@offcomfrt.com', 'the WMS contact email is normalised on the way in');
+    assert.ok(saved.operator.pinSetAt, 'and the issue date is recorded');
+    assert.ok(!('approvalPinHash' in saved.operator) && !('password' in saved.operator), 'no credential is ever returned');
+
+    // The column holds a bcrypt hash and nothing else.
+    const row = (await exec('SELECT approval_pin_hash, password_hash FROM hub_operators WHERE username = $1', [sup])).rows[0];
+    assert.match(row.approval_pin_hash, /^\$2[aby]\$/, 'the PIN is stored as a hash');
+    assert.ok(!JSON.stringify(row).includes(PIN), 'the plaintext PIN exists nowhere in the row');
+    assert.notEqual(row.approval_pin_hash, row.password_hash, 'step-up is a genuinely SEPARATE credential (§19)');
+
+    // It is audited — presence, not the secret.
+    const log = await auditDb.listAudit(pool, { entity: 'operator', action: 'wms.user.pin_set', limit: 50 });
+    const mine = log.rows.filter((r) => r.entityKey === sup);
+    assert.ok(mine.length >= 1, 'issuing a PIN is audited');
+    assert.deepEqual(detailOf(mine[0]), { pinChanged: true, hasPin: true, email: 'owner@offcomfrt.com' });
+    assert.ok(!JSON.stringify(mine).includes(PIN), 'and the audit row does not contain the PIN');
+
+    // Now the ceremony: with a dedicated PIN in place, the LOGIN PASSWORD IS NOT
+    // EVEN OFFERED — proving §19's separate credential rather than a convenience.
+    const probe = await openExceptionFor();
+    await assert.rejects(() => exceptionsDb.resolveException(pool, {
+        exceptionId: probe.exceptionId, resolution: 'Resume', supervisorUsername: sup, supervisorSecret: 'login-pass-1',
+        verifySupervisor: verifyStepUp, actor: sup
+    }), wmsError('WMS_BAD_CREDENTIALS'));
+    const ok = await exceptionsDb.resolveException(pool, {
+        exceptionId: probe.exceptionId, resolution: 'Resume', supervisorUsername: sup, supervisorSecret: PIN,
+        verifySupervisor: verifyStepUp, actor: sup
+    });
+    assert.equal(ok.exception.status, 'Resume');
+    const approval = (await exec('SELECT credential_kind, supervisor_email, step_up_ok FROM wms_supervisor_approvals WHERE exception_id = $1',
+        [probe.exceptionId])).rows[0];
+    assert.equal(approval.credential_kind, 'pin', 'the evidence row says WHICH credential was proved');
+    assert.equal(approval.supervisor_email, 'owner@offcomfrt.com');
+    assert.equal(approval.step_up_ok, true);
+
+    // A revoke drops the account back to the Hub-password fallback (and clears any
+    // lockout with it), which is what makes a departing supervisor's credential killable.
+    const revoked = await usersDb.clearApprovalCredential(pool, { username: sup, actor: sup });
+    assert.equal(revoked.operator.hasApprovalPin, false);
+    assert.equal(revoked.operator.pinSetAt, null);
+    await assert.rejects(() => usersDb.clearApprovalCredential(pool, { username: sup, actor: 'nobody', byAdmin: false }),
+        wmsError('WMS_FORBIDDEN'));
+    const backToPassword = await openExceptionFor();
+    await exceptionsDb.resolveException(pool, {
+        exceptionId: backToPassword.exceptionId, resolution: 'Resume', supervisorUsername: sup, supervisorSecret: 'login-pass-1',
+        verifySupervisor: verifyStepUp, actor: sup
+    });
+    const kind = (await exec('SELECT credential_kind FROM wms_supervisor_approvals WHERE exception_id = $1', [backToPassword.exceptionId])).rows[0];
+    assert.equal(kind.credential_kind, 'password', 'revoking a PIN returns the account to the Hub-password fallback');
+});
+
+test('step-up throttle: five wrong secrets shut the ceremony, and every refusal is audited', { skip: SKIP }, async () => {
+    const sup = await makeSupervisor({ password: 'throttle-pass-1' });
+    const probe = await openExceptionFor();
+    assert.equal((await stepup.getState(pool, sup)).attempts, 0, 'a fresh account starts with no history');
+
+    const guess = async (secret) => exceptionsDb.resolveException(pool, {
+        exceptionId: probe.exceptionId, resolution: 'Resume', supervisorUsername: sup,
+        supervisorSecret: secret, verifySupervisor: verifyStepUp, actor: sup
+    });
+    for (let i = 1; i <= stepup.MAX_ATTEMPTS; i += 1) {
+        await assert.rejects(() => guess(`guess-${i}`), (err) => {
+            assert.equal(err.code, 'WMS_BAD_CREDENTIALS', `attempt ${i}`);
+            assert.equal(err.attemptsLeft, Math.max(0, stepup.MAX_ATTEMPTS - i), 'the client is told what is left');
+            return true;
+        });
+    }
+    // The sixth attempt is refused BEFORE the transaction opens — so even the right
+    // secret cannot get through, and guessing faster does not help.
+    await assert.rejects(() => guess('throttle-pass-1'),
+        (err) => err.code === 'WMS_STEP_UP_LOCKED' && err.status === 429);
+
+    const state = await stepup.getState(pool, sup);
+    assert.equal(state.locked, true);
+    assert.equal(state.attempts, stepup.MAX_ATTEMPTS);
+    const raw = await exec('SELECT * FROM wms_stepup_throttle WHERE username = $1', [sup]);
+    assert.deepEqual(Object.keys(raw.rows[0]).sort(),
+        ['attempts', 'last_failed_at', 'locked_until', 'username', 'window_started_at'],
+        'the table holds counters and timestamps only (§19: a PIN is never logged)');
+    assert.ok(!JSON.stringify(raw.rows).includes('guess-1'), 'no attempted secret is stored');
+
+    // None of it resolved the exception — every attempt rolled back.
+    assert.equal((await exec('SELECT status FROM wms_exceptions WHERE id = $1', [probe.exceptionId])).rows[0].status, 'Open');
+    const denied = await auditDb.listAudit(pool, { entity: 'exception', action: 'wms.exception.resolve_denied', limit: 300 });
+    const mine = denied.rows.filter((r) => r.entityKey === String(probe.exceptionId));
+    assert.ok(mine.length >= stepup.MAX_ATTEMPTS + 1, `${mine.length} refusals audited`);
+    assert.ok(mine.some((r) => detailOf(r).reason === 'WMS_STEP_UP_LOCKED'), 'the lockout itself is an audited event');
+    assert.ok(!JSON.stringify(mine).includes('guess-1') && !JSON.stringify(mine).includes('throttle-pass-1'),
+        'the audit trail names the refusal, never the secrets tried');
+
+    // The lockout expires by itself and a correct secret then clears the history.
+    await exec('UPDATE wms_stepup_throttle SET locked_until = $1 WHERE username = $2', [new Date(Date.now() - 1000), sup]);
+    const resolved = await guess('throttle-pass-1');
+    assert.equal(resolved.exception.status, 'Resume');
+    const cleared = await exec('SELECT COUNT(*)::int AS n FROM wms_stepup_throttle WHERE username = $1', [sup]);
+    assert.equal(cleared.rows[0].n, 0, 'a good secret wipes the counter rather than leaving a penalty on file');
+});
+
+test('§9.6 email attestation: inert until switched on, then a real second factor', { skip: SKIP }, async () => {
+    const withMail = await makeSupervisor({ password: 'mail-pass-1', email: 'owner@offcomfrt.com' });
+    const noMail = await makeSupervisor({ password: 'nomail-pass-1' });
+
+    // OFF (the shipped default): the secret alone resolves, so no supervisor is
+    // locked out of their own job before addresses have been collected.
+    await settings.setSetting(pool, { key: 'supervisor_email_required', value: false, kind: 'boolean', actor: 'p6admin' });
+    // Read the flag exactly the way the route does (wmsRoutes.js passes
+    // req.wmsSettings.supervisor_email_required), so this proves the saved toggle
+    // really travels table → loadSettings → gate rather than a hardcoded boolean.
+    const gateOn = async () => (await settings.loadSettings(pool, { fresh: true })).supervisor_email_required === true;
+    assert.equal(await gateOn(), false, 'the default is off');
+    const relaxed = await openExceptionFor();
+    const off = await exceptionsDb.resolveException(pool, {
+        exceptionId: relaxed.exceptionId, resolution: 'Resume', supervisorUsername: withMail,
+        supervisorSecret: 'mail-pass-1', supervisorEmail: 'whoever@else.invalid',
+        emailRequired: await gateOn(), verifySupervisor: verifyStepUp, actor: withMail
+    });
+    assert.equal(off.exception.status, 'Resume');
+    const offRow = (await exec('SELECT supervisor_email FROM wms_supervisor_approvals WHERE exception_id = $1', [relaxed.exceptionId])).rows[0];
+    assert.equal(offRow.supervisor_email, 'owner@offcomfrt.com',
+        'the evidence records the provisioned address, never an unverified string someone typed');
+
+    // ON: three distinct refusals, each telling the operator what to do about it.
+    await settings.setSetting(pool, { key: 'supervisor_email_required', value: true, kind: 'boolean', actor: 'p6admin' });
+    assert.equal(await gateOn(), true, 'saving the toggle reaches a reader without a restart');
+    const decide = async (over) => exceptionsDb.resolveException(pool, Object.assign({
+        resolution: 'Resume', verifySupervisor: verifyStepUp, actor: withMail, emailRequired: await gateOn()
+    }, over));
+    const p1 = await openExceptionFor();
+    await assert.rejects(() => decide({ exceptionId: p1.exceptionId, supervisorUsername: noMail, supervisorSecret: 'nomail-pass-1', supervisorEmail: 'a@b.com' }),
+        (err) => err.code === 'WMS_EMAIL_NOT_PROVISIONED' && err.status === 409 && /Users and roles/.test(err.message));
+    const p2 = await openExceptionFor();
+    await assert.rejects(() => decide({ exceptionId: p2.exceptionId, supervisorUsername: withMail, supervisorSecret: 'mail-pass-1', supervisorEmail: 'wrong@b.com' }),
+        (err) => err.code === 'WMS_EMAIL_MISMATCH' && err.status === 401);
+    const p3 = await openExceptionFor();
+    await assert.rejects(() => decide({ exceptionId: p3.exceptionId, supervisorUsername: withMail, supervisorSecret: 'mail-pass-1', supervisorEmail: '' }),
+        wmsError('WMS_INVALID_EMAIL'));
+    // The secret is still checked even when the email is right — it is AND, not OR.
+    const p4 = await openExceptionFor();
+    await assert.rejects(() => decide({ exceptionId: p4.exceptionId, supervisorUsername: withMail, supervisorSecret: 'nope', supervisorEmail: 'owner@offcomfrt.com' }),
+        wmsError('WMS_BAD_CREDENTIALS'));
+
+    const p5 = await openExceptionFor();
+    const attested = await decide({
+        exceptionId: p5.exceptionId, supervisorUsername: withMail, supervisorSecret: 'mail-pass-1',
+        supervisorEmail: ' OWNER@offcomfrt.com '   // case and padding are not identity
+    });
+    assert.equal(attested.exception.status, 'Resume');
+    const row = (await exec('SELECT credential_kind, supervisor_email FROM wms_supervisor_approvals WHERE exception_id = $1', [p5.exceptionId])).rows[0];
+    assert.deepEqual(row, { credential_kind: 'password', supervisor_email: 'owner@offcomfrt.com' });
+
+    // Every refusal above is audited, and none of them resolved anything.
+    const stillOpen = await exec("SELECT COUNT(*)::int AS n FROM wms_exceptions WHERE id = ANY($1) AND status = 'Open'",
+        [[p1.exceptionId, p2.exceptionId, p3.exceptionId, p4.exceptionId]]);
+    assert.equal(stillOpen.rows[0].n, 4, 'an email refusal rolls the whole resolution back');
+
+    await settings.setSetting(pool, { key: 'supervisor_email_required', value: false, kind: 'boolean', actor: 'p6admin' });
+});
+
+// ── §22 the scheduled jobs, run for real against PostgreSQL ─────────────────
+// The fake-pool suite (test/wms-jobs.test.js) proves the shape; this proves the SQL
+// actually executes, the run ledger really persists, and /wms/health really answers.
+test('jobs: every §22 job runs against a real database and lands in the run ledger', { skip: SKIP }, async () => {
+    await ensureFixtures();
+    const before = await jobsSvc.listRuns(pool);
+    assert.equal(before.length, 7, 'the hub lists all seven §22 rows even before anything has run');
+
+    const ran = [];
+    for (const name of ['balance_reconcile', 'idle_session_sweep', 'po_expected_date', 'label_queue_check', 'failed_upload_retry', 'manual_inventory_mirror']) {
+        const out = await jobsSvc.runJob(pool, name, { actor: 'p6admin' });
+        ran.push(out);
+        assert.equal(out.job, name);
+        assert.ok(['ok', 'warn', 'skipped'].includes(out.status), `${name} returned "${out.status}" — an error is a failure here`);
+        assert.ok(out.detail && out.detail.length > 10, `${name} explains itself: ${out.detail}`);
+        assert.equal(typeof out.durationMs, 'number');
+    }
+    // The mirror tick with its flag off must REPORT the cutover delta, not write it.
+    const mirrorRun = ran.find((r) => r.job === 'manual_inventory_mirror');
+    assert.equal(mirrorRun.status, 'skipped');
+    assert.equal(mirrorRun.counters.enabled, false);
+    assert.equal(typeof mirrorRun.counters.wouldChange, 'number');
+
+    // The purge is the one job a person may not trigger. Whether the hourly timer has
+    // already ticked earlier in this file is beside the point — what must hold is that
+    // a refused click leaves the ledger exactly as it found it.
+    const purgeBefore = (await jobsSvc.listRuns(pool)).find((r) => r.job === 'video_purge');
+    await assert.rejects(() => jobsSvc.runJob(pool, 'video_purge', { actor: 'p6admin' }), wmsError('WMS_JOB_SCHEDULE_ONLY'));
+
+    const after = await jobsSvc.listRuns(pool);
+    const byName = new Map(after.map((r) => [r.job, r]));
+    for (const out of ran) {
+        const row = byName.get(out.job);
+        assert.ok(row.runs >= 1, `${out.job} is recorded`);
+        assert.equal(row.lastStatus, out.status, 'and what it reported is what was stored');
+        // last_counters is a JSON TEXT column, so whatever JSON cannot carry comes back
+        // in the only form it can: a Date returns as its ISO string (the Settings
+        // screen formats it either way). Everything JSON DOES carry must be identical.
+        assert.deepEqual(row.lastCounters, JSON.parse(JSON.stringify(out.counters)),
+            'counters survive the round trip through JSON');
+    }
+    const purgeUntouched = (await jobsSvc.listRuns(pool)).find((r) => r.job === 'video_purge');
+    assert.equal(purgeUntouched.runs, purgeBefore.runs, 'the refused trigger did not even record an attempt');
+    assert.equal(purgeUntouched.lastStatus, purgeBefore.lastStatus, 'and left the stored outcome alone');
+
+    // /wms/health in the shape §22 specifies, on a real database.
+    const health = await jobsSvc.healthSnapshot(pool);
+    for (const key of ['ok', 'db', 'r2', 'cache', 'lastReconcile', 'imbalances', 'failedUploads']) {
+        assert.ok(key in health, `§22 key "${key}" missing from the live /wms/health`);
+    }
+    assert.equal(health.db, 'up');
+    assert.equal(health.r2, 'mock', 'the health endpoint says the mock backend is a mock');
+    assert.equal(health.storage.real, false);
+    assert.equal(health.lastReconcile instanceof Date, true, 'the reconcile tick really stamped the ledger');
+    assert.equal(health.neverRun.includes('video_purge'), purgeUntouched.lastStatus === 'never',
+        'the hub calls the purge never-run exactly when it has never run, and never invents a tick');
+
+    // Its scheduler lives in videoRetentionCron.js, so it reports its own outcome.
+    // A clock in 2000 means nothing is past retain_until: the pass is a no-op that
+    // still has to reach the run ledger.
+    const idlePurge = await retentionCron.runOnce({ now: new Date('2000-01-01T00:00:00Z'), pool });
+    assert.equal(idlePurge.purged, 0, 'no footage is due on a clock that early');
+    const afterPurge = await jobsSvc.listRuns(pool);
+    const purgeRow = afterPurge.find((r) => r.job === 'video_purge');
+    assert.equal(purgeRow.lastStatus, 'ok', 'the hourly purge is visible beside the other six jobs');
+    assert.ok(purgeRow.runs > purgeUntouched.runs, 'and the scheduler, not a button, is what recorded it');
+    assert.equal(purgeRow.manuallyRunnable, false, 'visible, and still not clickable');
+    assert.deepEqual(purgeRow.lastCounters, { purged: 0, failed: 0, skipped: 0, objects: 0 });
+
+    // Running a job twice must be visible as two runs, not a replacement.
+    const twice = await jobsSvc.runJob(pool, 'label_queue_check', { actor: 'p6admin' });
+    assert.equal(twice.status, 'ok');
+    const reread = await jobsSvc.listRuns(pool);
+    assert.ok(reread.find((r) => r.job === 'label_queue_check').runs >= 2);
+
+    // A tick on a name nobody scheduled is not an outage, and it never throws.
+    assert.equal(await jobsSvc.tick('not_a_real_job', { pool }), null);
+});
+
+test('mirror: the §22 sync turns the derived number into manual_inventory.quantity, one SKU at a time', { skip: SKIP }, async () => {
+    await ensureFixtures();
+    const skuA = await newSku(50);        // the one the mirror will correct
+    const skuB = await newSku(70);        // the control that must never move
+    await ledgerDb.move(pool, { skuKey: skuA, type: 'INWARD', qty: 10, to: { location: await locId('P6-A'), bucket: 'Sellable' }, actor: 'recv', idempotencyKey: `mir1:${skuA}` });
+    await ledgerDb.move(pool, { skuKey: skuB, type: 'INWARD', qty: 20, to: { location: await locId('P6-A'), bucket: 'Sellable' }, actor: 'recv', idempotencyKey: `mir1:${skuB}` });
+
+    // 1. Flags off (the production state today) — the number does not move.
+    assert.equal(await legacyQty(skuA), 50);
+    const off = await mirror.syncSellable(pool, { skuKeys: [skuA, skuB] });
+    assert.equal(off.enabled, false);
+    assert.equal(off.written, 0);
+    assert.equal(await legacyQty(skuA), 50, 'a scheduled tick with the flag off cannot rewrite live stock');
+
+    // 2. A dry run shows exactly what the cutover would do.
+    const preview = await mirror.syncSellable(pool, { skuKeys: [skuA, skuB], dryRun: true });
+    const forA = (rep) => rep.rows.find((r) => r.skuKey === skuA);
+    assert.equal(forA(preview).before, 50);
+    assert.equal(forA(preview).after, 8, 'max(0, 10 Sellable − 0 reserved − 2 buffer)');
+    assert.equal(await legacyQty(skuA), 50, 'and a preview writes nothing');
+
+    // 3. Enabled, but the blast-radius guard goes first.
+    await settings.setSetting(pool, { key: 'wms_mirror_enabled', value: true, kind: 'boolean', actor: 'p6admin' });
+    assert.equal(await settings.isMirrorEnabled(pool), true);
+    const refused = await mirror.syncSellable(pool, { skuKeys: [skuA, skuB], maxSkus: 1 });
+    assert.equal(refused.aborted, true);
+    assert.match(refused.note, /blast-radius/);
+    assert.equal(await legacyQty(skuA), 50, 'refusing means refusing, not writing half the list');
+
+    // 4. The real write, scoped to one SKU. The control row is untouched.
+    const wrote = await mirror.syncSellable(pool, { skuKeys: [skuA], actor: 'p6admin', reason: 'manual' });
+    assert.equal(wrote.aborted, false);
+    assert.equal(wrote.written, 1);
+    assert.equal(await legacyQty(skuA), 8, 'the derived number is what Shopify and Zoho now read');
+    assert.equal(await legacyQty(skuB), 70, 'a scoped run never touches another SKU');
+    const log = await auditDb.listAudit(pool, { entity: 'manual_inventory', action: 'wms.inventory.mirror', limit: 20 });
+    assert.ok(log.rows.some((r) => String(r.detail).includes(skuA)), 'the write is attributed and explained');
+
+    // 5. An Active reservation lowers the number WITHOUT being a movement — this is
+    //    exactly why the mirror is a job rather than a hook on ledger-db.move().
+    await reservationsDb.reserveOrder(pool, { orderRef: `P6MIR-${PID}`, source: 'test', items: [{ skuKey: skuA, qty: 3 }], actor: 'p6packer' });
+    const afterReserve = await mirror.deriveSellable(pool, { skuKeys: [skuA] });
+    assert.equal(afterReserve[0].reserved, 3);
+    assert.equal(afterReserve[0].after, 5);
+    await mirror.syncSellable(pool, { skuKeys: [skuA], audit: false });
+    assert.equal(await legacyQty(skuA), 5);
+
+    // 6. A per-SKU buffer beats the default, and never goes below zero.
+    await exec(`INSERT INTO wms_sku_planning (sku_key, shopify_buffer) VALUES ($1, 4) ON CONFLICT (sku_key) DO UPDATE SET shopify_buffer = 4`, [skuA]);
+    const buffered = await mirror.deriveSellable(pool, { skuKeys: [skuA] });
+    assert.equal(buffered[0].buffer, 4);
+    assert.equal(buffered[0].after, 3, '10 − 3 reserved − 4 buffer');
+    await exec(`UPDATE wms_sku_planning SET shopify_buffer = 40 WHERE sku_key = $1`, [skuA]);
+    const floored = await mirror.deriveSellable(pool, { skuKeys: [skuA] });
+    assert.equal(floored[0].after, 0, 'a buffer larger than stock yields 0, never a negative quantity');
+
+    // 7. Turning the mirror back off stops the writes immediately (§23 rollback).
+    await settings.setSetting(pool, { key: 'wms_mirror_enabled', value: false, kind: 'boolean', actor: 'p6admin' });
+    await exec('UPDATE manual_inventory SET quantity = 50 WHERE sku_key = $1', [skuA]);
+    const afterOff = await mirror.syncSellable(pool, { skuKeys: [skuA] });
+    assert.equal(afterOff.written, 0);
+    assert.equal(await legacyQty(skuA), 50, 'a flag flip is the whole rollback');
+
+    const rec = await reconcile.reconcile(pool, { limit: 100000 });
+    assert.equal(rec.differences.length, 0, 'mirroring left the ledger reconciled');
+    await exec('DELETE FROM wms_sku_planning WHERE sku_key = $1', [skuA]);
+});
+
 test.after(async () => {
     if (!pool) return;
+    try {
+        if (TEMP_OPERATORS.length) {
+            await exec(`DELETE FROM wms_supervisor_approvals WHERE approver = ANY($1)`, [TEMP_OPERATORS]);
+            await exec(`DELETE FROM wms_stepup_throttle WHERE username = ANY($1)`, [TEMP_OPERATORS]);
+            // wms_audit is deliberately NOT deleted: WMS invariant 2 makes it
+            // append-only (the trigger refuses DELETE) so evidence cannot be
+            // destroyed, and actor is a name, not a foreign key, so the operators
+            // can still go. Their audit rows stay behind — in a disposable database
+            // that is the correct end state for an audit trail.
+            await exec(`DELETE FROM hub_operators WHERE username = ANY($1)`, [TEMP_OPERATORS]);
+        }
+    } catch (err) { console.warn('phase6 temp-operator cleanup failed:', err.message); }
+    // ── scratch teardown ────────────────────────────────────────────────────
+    // Every run of this file mints PID-keyed SKUs and packing sessions. Left in
+    // place they grew manual_inventory past 600 rows, which silently pushed another
+    // suite's fixture out of its own `ORDER BY sku_key LIMIT 500` baseline. This is
+    // teardown of scratch data, not a business operation, so it disables the
+    // append-only trigger the way the migration itself does — see wms-db-live.test.js.
+    // One multi-statement call on one connection: session_replication_role is
+    // per-session, so it would not survive the pool handing the next exec elsewhere.
+    try {
+        const sku = `p6-test-${PID}%`;
+        const orders = [`P6-${PID}-%`, `P6SAFE-${PID}-%`];
+        const like = (col) => orders.map((p) => `${col} LIKE '${p}'`).join(' OR ');
+        const sess = `(SELECT id FROM wms_pack_sessions WHERE ${like('order_ref')})`;
+        const exc = `(SELECT id FROM wms_exceptions WHERE ${like('order_ref')})`;
+        const vid = `(SELECT id FROM wms_videos WHERE ${like('order_ref')})`;
+        await exec(`
+            SET session_replication_role = replica;
+            DELETE FROM wms_supervisor_approvals WHERE exception_id IN ${exc};
+            DELETE FROM wms_exceptions WHERE ${like('order_ref')};
+            DELETE FROM wms_video_parts WHERE video_id IN ${vid};
+            DELETE FROM wms_videos WHERE ${like('order_ref')};
+            DELETE FROM wms_pack_scans WHERE ${like('order_ref')};
+            DELETE FROM wms_pack_session_lines WHERE session_id IN ${sess};
+            DELETE FROM wms_order_events WHERE ${like('order_ref')};
+            DELETE FROM wms_movements WHERE session_id IN ${sess};
+            DELETE FROM wms_pack_sessions WHERE ${like('order_ref')};
+            DELETE FROM wms_stock_balances WHERE sku_key LIKE '${sku}';
+            DELETE FROM wms_reservations WHERE sku_key LIKE '${sku}';
+            DELETE FROM wms_movements WHERE sku_key LIKE '${sku}';
+            DELETE FROM wms_stock_snapshot WHERE sku_key LIKE '${sku}';
+            DELETE FROM wms_adjustments WHERE sku_key LIKE '${sku}';
+            DELETE FROM wms_barcodes WHERE sku_key LIKE '${sku}';
+            DELETE FROM wms_sku_planning WHERE sku_key LIKE '${sku}';
+            DELETE FROM manual_inventory WHERE sku_key LIKE '${sku}';
+            RESET session_replication_role;`);
+    } catch (err) { console.warn('phase6 scratch cleanup failed:', err.message); }
     try { await restoreFlags(); } finally { await pool.end(); }
 });

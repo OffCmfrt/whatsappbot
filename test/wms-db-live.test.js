@@ -901,7 +901,11 @@ test.after(async () => {
 /** Also proves the baseline read a cutover decision has to be made on. */
 test('real database: the opening baseline compares legacy against the buckets', { skip: SKIP }, async () => {
     await ensureFixtures();
-    const baseline = await ledgerDb.openingBaseline(pool, { limit: 500 });
+    // This scratch database is shared by every suite, and the baseline is ordered by
+    // sku_key. The fixture SKUs start with "wms-", which sorts after the p5-/p6- peers,
+    // so a 500-row read used to cut them off entirely and the fixture disappeared from
+    // its own assertion. Read the whole catalogue instead — openingBaseline caps itself.
+    const baseline = await ledgerDb.openingBaseline(pool, { limit: 5000 });
     const mine = baseline.rows.find((r) => r.skuKey === SKU);
     assert.ok(mine, 'the fixture SKU must appear in the baseline');
     assert.equal(mine.legacyQuantity, 42, 'the legacy number is reported as-is, never corrected');

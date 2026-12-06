@@ -570,7 +570,8 @@ test('an exception decision demands a supervisor identity and never offers the v
     let dlg = dialogs(h.dom).pop();
     const decision = byAria(dlg, 'Decision');
     assert.ok(!decision.children.map((o) => o.attrs.value).includes('ApproveWithoutVideo'), 'a Missing unit cannot be waved through without video (§9.6)');
-    assert.equal(byAria(dlg, 'Supervisor password').attrs.type, 'password', 'the step-up secret is a password field');
+    assert.equal(byAria(dlg, 'Supervisor PIN').attrs.type, 'password', 'the step-up secret is a password field');
+    assert.equal(byAria(dlg, 'Supervisor email').attrs.type, 'email', '§9.6 pairs the approval with an email field');
     assert.match(textOf(dlg), /Four-eyes/i, 'the requirement is stated where it is typed');
     buttonNamed(dlg, 'Confirm').fire('click');
     await flush();
@@ -578,10 +579,10 @@ test('an exception decision demands a supervisor identity and never offers the v
     dlg = dialogs(h.dom).pop();
     byAria(dlg, 'Decision').value = 'Resume';
     byAria(dlg, 'Supervisor username').value = 'sup-1';
-    byAria(dlg, 'Supervisor password').value = 's3cret-supervisor';
+    byAria(dlg, 'Supervisor PIN').value = 's3cret-supervisor';
     buttonNamed(dlg, 'Confirm').fire('click');
     await flush();
-    assert.deepEqual(h.lastBody('/resolve'), { resolution: 'Resume', note: null, supervisorUsername: 'sup-1', supervisorSecret: 's3cret-supervisor' }, 'the secret is sent for verification only');
+    assert.deepEqual(h.lastBody('/resolve'), { resolution: 'Resume', note: null, supervisorUsername: 'sup-1', supervisorSecret: 's3cret-supervisor', supervisorEmail: null }, 'the secret is sent for verification only');
     assert.ok(!textOf(h.dom).includes('s3cret-supervisor'), 'the secret never appears in the DOM, not even echoed back');
 });
 
@@ -844,4 +845,138 @@ test('the six screens never hardcode R2 credentials or an endpoint (§19)', () =
     const svc = fs.readFileSync(path.join(__dirname, '..', 'src', 'services', 'wms', 'videoStorage.js'), 'utf8');
     (['WMS_R2_ACCOUNT_ID', 'WMS_R2_BUCKET', 'WMS_R2_ACCESS_KEY_ID', 'WMS_R2_SECRET_ACCESS_KEY']).forEach((v) => assert.ok(svc.includes(v), v + ' is read from the environment'));
     assert.ok(!/process\.env\.WMS_R2_[A-Z_]+\s*\|\|?\s*['"][^'"]{6,}['"]/.test(svc), 'no default credential is compiled in');
+});
+
+// ── 11. §22 jobs + health, surfaced on the Settings screen ─────────────────
+// The job table is imported from the service rather than restated here, so a job
+// added to §22 without a UI row (or a cadence quietly edited) fails this file.
+
+const { JOBS, JOB_NAMES } = require('../src/services/wms/jobs.js');
+
+function jobLedgerRows() {
+    const at = new Date(Date.now() - 3600 * 1000).toISOString();
+    return JOB_NAMES.map((name) => ({
+        job: name, title: JOBS[name].title, cadence: JOBS[name].cadence, cron: JOBS[name].cron,
+        manuallyRunnable: JOBS[name].manual !== false, runs: 2, lastRunAt: at,
+        lastStatus: name === 'manual_inventory_mirror' ? 'skipped' : 'ok',
+        lastDetail: `${JOBS[name].title}: nothing outstanding`, lastCounters: null, lastError: null
+    }));
+}
+
+const HEALTH = {
+    ok: true, db: 'up', r2: 'mock', cache: 'warm', lastReconcile: new Date(Date.now() - 7200 * 1000).toISOString(),
+    imbalances: 0, failedUploads: 1, reconcileStatus: 'ok', idleSessions: 2, overduePos: 0, labelQueue: 4,
+    mirrorEnabled: false, mirrorWouldChange: 0, flags: { ledger: false, mirror: false },
+    failingJobs: [], neverRun: ['po_expected_date'], storage: { backend: 'mock', real: false, note: 'in-memory', bucket: null },
+    checkedAt: new Date().toISOString()
+};
+
+function settingsRoutes(extra) {
+    return Object.assign({
+        // Insertion order matters: boot's findRoute takes the first key that
+        // matches, so the run endpoint must precede the list it nests under.
+        '/jobs/balance_reconcile/run': { job: { job: 'balance_reconcile', title: 'Balance reconcile', status: 'ok', detail: '0 balance difference(s)' } },
+        '/jobs': { jobs: jobLedgerRows() },
+        '/health': HEALTH,
+        '/settings': { settings: { wms_ledger_enabled: false, wms_mirror_enabled: false, require_video: true, count_mode: false, supervisor_email_required: false, idleMinutes: 45 } }
+    }, extra || {});
+}
+
+async function openSettings(h) {
+    h.shell.renderRoute('config');
+    await flush();
+    return h.dom.getElementById('wmsMain');
+}
+
+test('Settings mounts the §22 job ledger from the API, all seven rows with their real cadence', async () => {
+    const h = boot({ caps: ['config.edit', 'reports.view'], routes: settingsRoutes() });
+    const main = await openSettings(h);
+    assert.ok(h.apiPaths().includes('GET /jobs'), 'the job list is read from /jobs, not baked into the client');
+    assert.ok(h.apiPaths().includes('GET /health'), 'and health from the endpoint a curl would hit');
+    const t = textOf(main);
+    assert.match(t, /Scheduled jobs/, 'the section is titled for an operator, not a developer');
+    JOB_NAMES.forEach((name) => {
+        assert.ok(t.includes(JOBS[name].title), name + ' appears under its §22 title');
+        assert.ok(t.includes(JOBS[name].cadence), name + ' prints the §22 cadence verbatim');
+    });
+    assert.match(t, /2 run\(s\)/, 'the run count is the recorded one');
+    assert.match(t, /nothing outstanding/, 'and so is what the last tick found');
+    // A job whose cadence is longer than the old column was must still render whole.
+    assert.ok(t.includes('after every write + nightly'), 'the full manual_inventory_mirror cadence survives the round trip');
+});
+
+test('only video_purge is schedule-only, and no click on it can reach the delete path (§10.3)', async () => {
+    const h = boot({ caps: ['config.edit', 'reports.view'], routes: settingsRoutes() });
+    const main = await openSettings(h);
+    const labels = labelsOf(main).filter((l) => l === 'Run now' || l === 'Schedule only');
+    assert.equal(labels.filter((l) => l === 'Schedule only').length, 1, 'exactly one job refuses a person');
+    assert.equal(labels.filter((l) => l === 'Run now').length, JOB_NAMES.length - 1, 'every other job is hand-runnable');
+
+    const purge = buttons(main).filter((b) => (b.textContent || '').trim() === 'Schedule only')[0];
+    assert.equal(purge.disabled, true, 'the purge button is disabled, not merely quiet');
+    purge.fire('click');
+    await flush();
+    assert.equal(h.count('/jobs/video_purge/run'), 0, 'clicking it sends nothing at all');
+});
+
+test('Run now posts to that job alone, reports the outcome, and re-reads the ledger', async () => {
+    const h = boot({ caps: ['config.edit', 'reports.view'], routes: settingsRoutes() });
+    const main = await openSettings(h);
+    const before = h.count('/jobs');
+    buttons(main).filter((b) => (b.textContent || '').trim() === 'Run now')[0].fire('click');
+    await flush();
+    const post = h.calls.filter((c) => c.method === 'POST' && c.url.includes('/jobs/'))[0];
+    assert.ok(post && /\/jobs\/balance_reconcile\/run$/.test(post.url), 'the button runs the job it sits beside, nothing else');
+    assert.deepEqual(post.body, {}, 'a job run takes no parameters to tamper with');
+    assert.ok(h.toasts().some((x) => /Balance reconcile: 0 balance difference\(s\)/.test(x)), 'the reply is the server sentence, not a generic success');
+    assert.ok(h.count('/jobs') > before, 'the table is re-read so the run count on screen is the stored one');
+});
+
+test('a job run that the server refuses is shown as a refusal and the button is usable again', async () => {
+    const h = boot({
+        caps: ['config.edit', 'reports.view'], routes: settingsRoutes({
+            '/jobs/balance_reconcile/run': { __fail: { status: 403, code: 'WMS_FORBIDDEN', error: 'Supervisor role required to run jobs' } },
+            '/jobs/video_purge/run': { __fail: { status: 403, code: 'WMS_JOB_SCHEDULE_ONLY', error: 'Video purge runs on the schedule only' } }
+        })
+    });
+    const main = await openSettings(h);
+    const btn = buttons(main).filter((b) => (b.textContent || '').trim() === 'Run now')[0];
+    btn.fire('click');
+    await flush();
+    assert.ok(h.toasts().some((x) => /Supervisor role required to run jobs/.test(x)), 'the server wording reaches the operator verbatim');
+    assert.equal(btn.disabled, false, 'a refusal never leaves the button stuck on “Running…”');
+    assert.equal(btn.textContent, 'Run now');
+});
+
+test('an empty or broken job ledger degrades to a sentence, never a blank panel', async () => {
+    const h = boot({ caps: ['config.edit', 'reports.view'], routes: settingsRoutes({ '/jobs': { jobs: [] } }) });
+    const main = await openSettings(h);
+    assert.match(textOf(main), /No jobs reported yet/, 'a schema that has not ticked yet explains itself');
+
+    const h2 = boot({ caps: ['config.edit', 'reports.view'], routes: settingsRoutes({ '/jobs': { __fail: { status: 500, error: 'Job runs unavailable' } } }) });
+    const main2 = await openSettings(h2);
+    assert.match(textOf(main2), /Job runs unavailable|Job ledger unavailable/, 'and so does a failure');
+    assert.ok(!/undefined|\[object/.test(textOf(main2)), 'no raw error object leaks to screen');
+});
+
+test('the health block renders every §22 key and refuses to overstate the mock bucket', async () => {
+    const h = boot({ caps: ['config.edit', 'reports.view'], routes: settingsRoutes() });
+    const main = await openSettings(h);
+    const t = textOf(main);
+    assert.match(t, /System health/, 'the section is labelled');
+    (['Database', 'Video storage (R2)', 'Settings cache', 'Last reconcile', 'Balance imbalances', 'Stalled uploads', 'Idle sessions', 'Overdue POs', 'Label reprint queue', 'Overall'])
+        .forEach((label) => assert.ok(t.includes(label), label + ' is reported'));
+    assert.match(t, /mock backend, not verified against real bytes/, 'the mock is named as a mock on screen');
+    assert.match(t, /Stalled uploads\s*1/, 'the numbers come from the payload');
+    assert.match(t, /Label reprint queue\s*4/, 'including the label queue');
+    assert.ok(!/R2 verified|storage connected|bucket confirmed/i.test(t), 'no wording claims real storage was proven');
+});
+
+test('the Settings flags table states that it only displays the production switches', async () => {
+    const h = boot({ caps: ['config.edit', 'reports.view'], routes: settingsRoutes() });
+    const main = await openSettings(h);
+    const t = textOf(main);
+    assert.match(t, /Production flags \(read-only\)/, 'the two stock flags are labelled read-only');
+    assert.match(t, /it does not flip them/, 'and the screen says so in words');
+    assert.deepEqual(labelsOf(main).filter((l) => /enable ledger|turn on|enable mirror/i.test(l)), [], 'no control on this screen can switch stock writing on');
 });

@@ -281,6 +281,58 @@ async function purgeEligible(dbPool, { now = new Date() } = {}) {
 }
 
 /**
+ * §22 "Failed-upload retry | every 5 min | re-drive interrupted multipart
+ * uploads" — the read half of that job.
+ *
+ * What the server CAN and cannot re-drive: §10.2 puts the bytes on the wire from
+ * the browser straight to R2, so a stalled upload has no server-side copy to
+ * push. Re-driving therefore means (a) noticing that a recording stopped making
+ * progress, (b) keeping the row resumable (the station asks for fresh presigned
+ * part URLs on reload — nothing here has to be unblocked), and (c) telling a
+ * supervisor, because §9.4 will not let that order complete without a video.
+ * The exception row is the actionable half, and §9.6 already has the exact type
+ * for it: "Video upload failure". This function only reports; jobs.js raises the
+ * exception once per video so a five-minute cadence cannot spam the queue.
+ *
+ * A video is "interrupted" when it is still Recording/Uploading/Failed and has
+ * not been touched for olderThanMinutes. Completed footage never appears here.
+ */
+async function interruptedUploads(dbPool, { now = new Date(), olderThanMinutes = 10, limit = 100 } = {}) {
+    const window = Math.max(Number(olderThanMinutes) || 10, 1);
+    const cutoff = new Date(now.getTime() - window * 60 * 1000);
+    const cap = Math.min(Math.max(Number(limit) || 100, 1), 500);
+    const client = await dbPool.connect();
+    try {
+        const res = await client.query(
+            `SELECT v.id, v.order_ref, v.session_id, v.station_id, v.status, v.uploaded_parts, v.total_parts,
+                    v.failure_reason, v.updated_at,
+                    EXISTS (SELECT 1 FROM wms_exceptions e
+                             WHERE e.order_ref = v.order_ref AND e.type = 'Video upload failure'
+                               AND e.status = 'Open') AS has_open_exception
+               FROM wms_videos v
+              WHERE v.status IN ('Recording','Uploading','Failed')
+                AND v.updated_at < $1
+              ORDER BY v.updated_at ASC
+              LIMIT $2`, [cutoff, cap]);
+        const rows = (res.rows || []).map((r) => ({
+            id: Number(r.id), orderRef: r.order_ref,
+            sessionId: r.session_id == null ? null : Number(r.session_id),
+            stationId: r.station_id == null ? null : Number(r.station_id),
+            status: r.status, uploadedParts: Number(r.uploaded_parts), totalParts: Number(r.total_parts),
+            reason: r.failure_reason || null, stalledAt: r.updated_at,
+            hasOpenException: r.has_open_exception === true
+        }));
+        return {
+            windowMinutes: window,
+            total: rows.length,
+            failed: rows.filter((r) => r.status === 'Failed').length,
+            awaitingException: rows.filter((r) => !r.hasOpenException).length,
+            rows
+        };
+    } finally { client.release(); }
+}
+
+/**
  * The §22 hourly purge: destroy every object for footage whose retention clock
  * has run out, then tombstone the row so the audit trail still shows a video
  * existed. Nothing else can delete evidence — there is no route to this.
@@ -361,5 +413,6 @@ module.exports = {
     listVideos,
     getVideo,
     purgeEligible,
+    interruptedUploads,
     purgeExpired
 };

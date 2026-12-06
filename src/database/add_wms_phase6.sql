@@ -12,9 +12,14 @@
 --
 --            No second login system: Users and Roles reuse hub_operators
 --            (wms_role / wms_status added in add_wms_ledger.sql §). Supervisor
---            step-up reuses hub_operators.password_hash (already bcrypt-hashed).
---            No new credential table is created — a second identity store is
---            exactly what plan §17 forbids.
+--            step-up verifies against hub_operators: the existing
+--            approval_pin_hash (provisioned by the operator themselves via
+--            POST /users/pin) when it is set, otherwise password_hash (bcrypt).
+--            §19 also asks for the supervisor's email, which hub_operators has
+--            never had, so it lives in a WMS-owned wms_contact_email column that
+--            Hub login does not read. No new operator/identity table is created
+--            — a second identity store is exactly what plan §17 forbids — and
+--            wms_stepup_throttle stores counters, not credentials.
 --
 --            No duplicate audit table: video view/download and every packing /
 --            exception action are written to the canonical append-only wms_audit.
@@ -304,10 +309,71 @@ CREATE TABLE IF NOT EXISTS wms_supervisor_approvals (
 );
 CREATE INDEX IF NOT EXISTS idx_wms_supappr_exc ON wms_supervisor_approvals(exception_id);
 
+-- ------------------------------------------------------------
+-- 10. Dedicated supervisor step-up credential, throttling and the §9.6/§19
+--     email attestation.
+--     hub_operators has no email column and Hub login reads password_hash
+--     only, so a separate APPROVAL secret is stored in approval_pin_hash (the
+--     column add_wms_ledger.sql already provisioned) and the WMS contact email
+--     goes in wms_contact_email. Neither column is read by the Hub login path,
+--     so identity and sign-in behaviour do not change: an operator with a PIN
+--     still signs in with the same password as everybody else. When a PIN IS
+--     provisioned it becomes the ONLY credential that can approve (§19), which
+--     is strictly stronger than the current password fallback.
+--     wms_stepup_throttle exists so repeated wrong secrets lock the ceremony
+--     instead of allowing unlimited guesses; it stores no secret, only counters
+--     and a lockout timestamp. No hash is written to it.
+--     All additive and idempotent; nothing here UPDATEs or DELETEs a row.
+-- ------------------------------------------------------------
+ALTER TABLE hub_operators ADD COLUMN IF NOT EXISTS wms_contact_email TEXT;
+ALTER TABLE hub_operators ADD COLUMN IF NOT EXISTS approval_pin_set_at TIMESTAMP;
+
+CREATE TABLE IF NOT EXISTS wms_stepup_throttle (
+    username          TEXT PRIMARY KEY,
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    window_started_at TIMESTAMP,
+    last_failed_at    TIMESTAMP,
+    locked_until      TIMESTAMP
+);
+-- Keyed by username only. Deliberately no foreign key to hub_operators: a
+-- revoked operator must stay throttled until the window passes, and the row is
+-- cleared on the next successful approval anyway.
+
+-- Which credential actually approved, and the §9.6 email of that person.
+-- credential_kind is 'pin' | 'password'; the secret itself is never stored.
+ALTER TABLE wms_supervisor_approvals ADD COLUMN IF NOT EXISTS credential_kind VARCHAR(16);
+ALTER TABLE wms_supervisor_approvals ADD COLUMN IF NOT EXISTS supervisor_email TEXT;
+
+-- ------------------------------------------------------------
+-- 11. Job run ledger (§22). Every scheduled job records one row per tick so
+--     /wms/health can answer "did the schedule actually run, and what did it
+--     find" without re-running expensive work on a request. One row per job
+--     name (upserted), never a history table, so this cannot grow unbounded.
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS wms_job_runs (
+    job          VARCHAR(48) PRIMARY KEY,
+    cadence      VARCHAR(24) NOT NULL,
+    last_run_at  TIMESTAMP,
+    last_status  VARCHAR(16),          -- ok | warn | error | skipped
+    last_detail  TEXT,                 -- one human sentence, never a secret
+    last_counters TEXT,                -- JSON numbers the health endpoint reads back
+    last_error   TEXT,
+    runs         BIGINT NOT NULL DEFAULT 0,
+    updated_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- §22 writes cadences verbatim, and "after every write + nightly" is 27 characters.
+-- VARCHAR(24) made the run-ledger INSERT fail for the mirror job, which would have
+-- hidden the one job the health endpoint most needs to talk about. Widening is a
+-- no-op on a fresh table and repairs one that already exists.
+ALTER TABLE wms_job_runs ALTER COLUMN cadence TYPE VARCHAR(48);
+
 COMMIT;
 
 -- ============================================================
 -- ROLLBACK (destructive — only while the WMS write flags are off):
+--     DROP TABLE IF EXISTS wms_job_runs;
+--     DROP TABLE IF EXISTS wms_stepup_throttle;
 --     DROP TABLE IF EXISTS wms_supervisor_approvals;
 --     DROP TABLE IF EXISTS wms_order_events;
 --     DROP TABLE IF EXISTS wms_exceptions;

@@ -60,6 +60,7 @@ const usersDb = require('../services/wms/users-db');
 const performanceDb = require('../services/wms/performance-db');
 const integrationsSvc = require('../services/wms/integrations');
 const videoStorage = require('../services/wms/videoStorage');
+const jobsSvc = require('../services/wms/jobs');
 const bcrypt = require('bcryptjs');
 
 const API_VERSION = 'wms-phase1';
@@ -95,15 +96,25 @@ function createRouter(overrides = {}) {
         performanceDb,
         integrationsSvc,
         videoStorage,
-        // Four-eyes step-up reuses the operator's existing WMS approval secret.
-        // approval_pin_hash (provisioned in add_wms_ledger.sql) is the dedicated
-        // step-up credential; password_hash (the SAME bcrypt credential the Hub login
-        // checks in apiRoutes.js) is the fallback. No second credential store is
-        // created. Tests inject a fake so they never need a real hash.
-        verifySupervisor: async (operatorRow, secret) => {
-            const hash = (operatorRow && (operatorRow.approval_pin_hash || operatorRow.password_hash));
+        jobsSvc,
+        // Four-eyes step-up. approval_pin_hash (provisioned in add_wms_ledger.sql
+        // and issued by POST /users/pin) is the DEDICATED step-up credential; when
+        // an account has one, it is the only thing that can approve. password_hash
+        // (the SAME bcrypt credential the Hub login checks in apiRoutes.js) is used
+        // only for accounts that have not provisioned a PIN yet. No second login
+        // system and no second credential store exist. The resolved value is the
+        // credential KIND, so the approval row can say which one was proved.
+        // Tests inject a fake so they never need a real hash.
+        verifySupervisor: async (operatorRow, secret, { field = 'any' } = {}) => {
+            const pin = operatorRow && operatorRow.approval_pin_hash;
+            const password = operatorRow && operatorRow.password_hash;
+            const hash = field === 'pin' ? pin : (field === 'password' ? password : (pin || password));
             if (!hash) return false;
-            try { return await bcrypt.compare(String(secret || ''), hash); }
+            try {
+                const match = await bcrypt.compare(String(secret || ''), hash);
+                if (!match) return false;
+                return field === 'pin' ? 'pin' : (field === 'password' ? 'password' : (pin ? 'pin' : 'password'));
+            }
             catch (_e) { return false; }
         },
         isMissingTable: wmsDb.isMissingTable
@@ -1231,12 +1242,15 @@ function createRouter(overrides = {}) {
     }));
 
     // Abort moves stock → ledger gated. The supervisor secret is verified against
-    // hub_operators.password_hash and never logged or stored.
+    // their dedicated approval PIN (Hub password only until one is issued) and
+    // never logged or stored. Attempts are throttled by wms_stepup_throttle.
     router.post('/exceptions/:id/resolve', wmsCan('pack.supervise', { ledger: true }), asyncRoute(async (req, res) => {
         const b = bodyOf(req);
         const result = await deps.exceptionsDb.resolveException(deps.pool, {
             exceptionId: req.params.id, resolution: b.resolution, note: b.note,
             supervisorUsername: b.supervisorUsername, supervisorSecret: b.supervisorSecret,
+            supervisorEmail: b.supervisorEmail,
+            emailRequired: req.wmsSettings && req.wmsSettings.supervisor_email_required === true,
             verifySupervisor: deps.verifySupervisor, actor: req.wms.username
         });
         deps.logOperatorActivity(req, 'wms.exception.resolve', `${req.params.id} ${b.resolution}`);
@@ -1245,7 +1259,10 @@ function createRouter(overrides = {}) {
 
     // ── users and roles over hub_operators (§17). NO second login. ──────────
     router.get('/users', wmsCan('users.manage'), asyncRoute(async (req, res) => {
-        res.json({ success: true, ...(await deps.usersDb.listOperators(deps.pool)) });
+        const roster = await deps.usersDb.listOperators(deps.pool);
+        // The roster cannot say who is reading it; the client needs that to know on
+        // which row to offer the self-service approval-PIN form.
+        res.json({ success: true, ...roster, me: req.wms.username });
     }));
 
     router.post('/users/role', wmsCan('users.manage'), asyncRoute(async (req, res) => {
@@ -1266,6 +1283,36 @@ function createRouter(overrides = {}) {
         res.json({ success: true, ...deps.usersDb.matrix() });
     }));
 
+    // §9.6/§19: an operator issues their OWN approval PIN (and may save the WMS
+    // contact email here too). Identity only — no verb — because a supervisor who
+    // cannot sign in to the Hub screen must still be able to set the credential
+    // they will approve with. The route never accepts another operator's name and
+    // never echoes a secret or a hash back.
+    router.post('/users/pin', wmsAny(), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        const result = await deps.usersDb.setApprovalCredential(deps.pool, {
+            username: req.wms.username, actor: req.wms.username,
+            secret: b.secret, currentSecret: b.currentSecret, email: b.email
+        });
+        deps.logOperatorActivity(req, 'wms.user.pin', result.pinChanged ? 'set' : 'email');
+        res.json({ success: true, ...result });
+    }));
+
+    // Self-revoke needs no verb; revoking someone else is an admin action.
+    router.post('/users/pin/clear', wmsAny(), asyncRoute(async (req, res) => {
+        const b = bodyOf(req);
+        const target = String(b.username || '').trim();
+        const isSelf = !target || target === req.wms.username;
+        if (!isSelf && !deps.wmsPerms.roleHasPermission(req.wms.wmsRole, 'users.manage')) {
+            return res.status(403).json({ success: false, code: 'WMS_FORBIDDEN', error: 'Only an admin can revoke another operator\'s approval PIN.' });
+        }
+        const result = await deps.usersDb.clearApprovalCredential(deps.pool, {
+            username: isSelf ? req.wms.username : target, actor: req.wms.username, byAdmin: !isSelf
+        });
+        deps.logOperatorActivity(req, 'wms.user.pin', `cleared ${target || req.wms.username}`);
+        res.json({ success: true, ...result });
+    }));
+
     // ── packer performance (§14 Insight). Read-only. ───────────────────────
     router.get('/performance/packers', wmsCan('reports.view'), asyncRoute(async (req, res) => {
         res.json({ success: true, ...(await deps.performanceDb.packerSummary(deps.pool, { from: req.query.from, to: req.query.to })) });
@@ -1280,8 +1327,27 @@ function createRouter(overrides = {}) {
         res.json({ success: true, ...(await deps.integrationsSvc.integrationStatus(deps.pool)) });
     }));
 
+    // ── §22 jobs and health ───────────────────────────────────────────────
+    // The schedule lives in wmsJobsCron.js; this is the window into it. Listing is a
+    // report read. Running one by hand needs config.edit — and video_purge refuses
+    // even then, because §10.3 forbids an operator-triggered delete of evidence.
+    router.get('/jobs', wmsCan('reports.view'), asyncRoute(async (req, res) => {
+        res.json({ success: true, jobs: await deps.jobsSvc.listRuns(deps.pool) });
+    }));
+
+    router.post('/jobs/:name/run', wmsCan('config.edit'), asyncRoute(async (req, res) => {
+        const out = await deps.jobsSvc.runJob(deps.pool, req.params.name, { actor: req.wms.username, now: new Date() });
+        deps.logOperatorActivity(req, 'wms.job.run', `${out.job}=${out.status}`);
+        res.json({ success: true, job: out });
+    }));
+
+    // §22: `/wms/health` answers DB, R2, cache and last-reconcile status. It reads
+    // the job run ledger instead of re-running work, so polling it is cheap. The
+    // API index is kept on both paths so a client pinning `version` still works.
     router.get(['/', '/health'], asyncRoute(async (req, res) => {
-        res.json({ success: true, version: API_VERSION, endpoints: describeRoutes(router) });
+        const index = { success: true, version: API_VERSION, endpoints: describeRoutes(router) };
+        if (req.path === '/') return res.json(index);
+        res.json(Object.assign(index, await deps.jobsSvc.healthSnapshot(deps.pool)));
     }));
 
     return router;

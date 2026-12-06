@@ -22,6 +22,7 @@ const identity = require('./identity');
 const perms = require('./permissions');
 const reservationsDb = require('./reservations-db');
 const ledgerDb = require('./ledger-db');
+const stepup = require('./stepup');
 const { withTransaction, toWmsError } = require('./wmsDb');
 
 const EXC_TYPES = Object.freeze([
@@ -119,7 +120,9 @@ async function countOpen(dbPool) {
 const DENIAL_CODES = new Set([
     'WMS_BAD_CREDENTIALS', 'WMS_SUPERVISOR_UNKNOWN', 'WMS_FORBIDDEN',
     'WMS_SELF_APPROVAL_FORBIDDEN', 'WMS_IDENTITY_REQUIRED',
-    'WMS_SUPERVISOR_REQUIRED', 'WMS_STEP_UP_UNAVAILABLE'
+    'WMS_SUPERVISOR_REQUIRED', 'WMS_STEP_UP_UNAVAILABLE',
+    // Step-up abuse and the §9.6 email attestation are refusals too.
+    'WMS_STEP_UP_LOCKED', 'WMS_EMAIL_MISMATCH', 'WMS_EMAIL_NOT_PROVISIONED', 'WMS_INVALID_EMAIL'
 ]);
 
 async function recordDenial(dbPool, { exceptionId, supervisor, resolution, code, actor }) {
@@ -144,12 +147,20 @@ async function recordDenial(dbPool, { exceptionId, supervisor, resolution, code,
  * different people, the approver must hold pack.supervise and pass step-up, and
  * ApproveWithoutVideo is reserved for the camera/upload types.
  *
- * @param {Function} verifySupervisor async (username, secret) => bool. Injected so
- *        this module never touches bcrypt; when absent the resolution is refused.
+ * Step-up is throttled: MAX_ATTEMPTS wrong secrets inside WINDOW_MINUTES shut
+ * the ceremony for LOCKOUT_MINUTES (§19 must be provable, not guessable). When a
+ * dedicated approval PIN exists it is the ONLY credential accepted; the Hub
+ * password is used solely for accounts that have not provisioned one yet. When
+ * settings.supervisor_email_required is on, §9.6's email is verified against the
+ * WMS contact email and recorded on the approval row.
+ *
+ * @param {Function} verifySupervisor async (operatorRow, secret, {field}) => bool|'pin'|'password'.
+ *        Injected so this module never touches bcrypt; when absent the resolution is refused.
  */
 async function resolveException(dbPool, {
     exceptionId, resolution, note = null, actor = 'system',
-    supervisorUsername, supervisorSecret, verifySupervisor, now = new Date()
+    supervisorUsername, supervisorSecret, supervisorEmail = null, emailRequired = false,
+    verifySupervisor, now = new Date()
 } = {}) {
     if (!RESOLUTIONS.includes(resolution)) throw createWmsError('WMS_UNKNOWN_RESOLUTION', 'Resolution must be Resume, Abort or ApproveWithoutVideo.', 422);
     if (typeof verifySupervisor !== 'function') {
@@ -157,6 +168,18 @@ async function resolveException(dbPool, {
     }
     const supervisor = String(supervisorUsername || '').trim();
     if (!supervisor || !supervisorSecret) throw createWmsError('WMS_SUPERVISOR_REQUIRED', 'Supervisor username and secret are required.', 422);
+    // §19 throttling runs BEFORE the transaction: the count has to survive the
+    // rollback that a refusal causes. Being outside withTransaction also means the
+    // .catch at the bottom cannot see it, so a locked ceremony is audited here —
+    // "someone kept guessing until it shut" is precisely the event §19 wants on film.
+    try {
+        await stepup.assertNotThrottled(dbPool, supervisor, { now });
+    } catch (err) {
+        if (err && DENIAL_CODES.has(err.code)) {
+            await recordDenial(dbPool, { exceptionId, supervisor, resolution, code: err.code, actor });
+        }
+        throw err;
+    }
 
     return withTransaction(dbPool, async (client) => {
         const exc = (await client.query('SELECT * FROM wms_exceptions WHERE id = $1 FOR UPDATE', [Number(exceptionId)])).rows[0];
@@ -167,14 +190,25 @@ async function resolveException(dbPool, {
         perms.assertNotSelfApproval({ requester: exc.raised_by, approver: supervisor, what: 'exception' });
 
         // The approver must be a real, active Hub operator with pack.supervise.
-        const op = (await client.query('SELECT id, username, wms_role, wms_status, is_active, approval_pin_hash, password_hash FROM hub_operators WHERE username = $1', [supervisor])).rows[0];
+        const op = (await client.query('SELECT id, username, wms_role, wms_status, is_active, approval_pin_hash, password_hash, wms_contact_email FROM hub_operators WHERE username = $1', [supervisor])).rows[0];
         if (!op || op.is_active === false) throw createWmsError('WMS_SUPERVISOR_UNKNOWN', 'That supervisor account does not exist or is inactive.', 403);
         if (!perms.roleHasPermission(perms.normalizeRole(op.wms_role), 'pack.supervise')) {
             throw createWmsError('WMS_FORBIDDEN', `Your role cannot approve packing exceptions: Release locks, approve exceptions.`, 403);
         }
+        // §9.6: the email of the person approving. Optional until every
+        // supervisor has one on file, then enforced by the setting.
+        const emailOnFile = stepup.normaliseEmail(op.wms_contact_email, { allowEmpty: true });
+        const emailSupplied = stepup.assertEmailAcceptable({
+            required: emailRequired === true, onFile: emailOnFile, supplied: supervisorEmail, supervisor
+        });
+        // The attestation is the address that was PROVISIONED, not whichever string
+        // was typed: while the gate is off a typed address is unverified, and an
+        // evidence row must not launder a guess into a fact.
+        const emailUsed = emailOnFile || emailSupplied || null;
         // Step-up: prove the secret belongs to THIS account (never logged).
-        const ok = await verifySupervisor(op, supervisorSecret);
-        if (!ok) throw createWmsError('WMS_BAD_CREDENTIALS', 'Supervisor credentials are incorrect.', 401);
+        const proof = await verifySupervisor(op, supervisorSecret, { field: op.approval_pin_hash ? 'pin' : 'password' });
+        if (!proof) throw createWmsError('WMS_BAD_CREDENTIALS', 'Supervisor credentials are incorrect.', 401);
+        const credentialKind = proof === true ? 'secret' : String(proof);
 
         if (resolution === 'ApproveWithoutVideo' && !NO_VIDEO_TYPES.has(exc.type)) {
             throw createWmsError('WMS_NO_VIDEO_NOT_ALLOWED', 'Without-video approval is only for Camera failure or Video upload failure.', 409);
@@ -205,10 +239,12 @@ async function resolveException(dbPool, {
         }
 
         await client.query(
-            `INSERT INTO wms_supervisor_approvals (exception_id, requestor, approver, approver_scope, step_up_ok, at)
-             VALUES ($1,$2,$3,'pack.supervise',TRUE,$4)`,
-            [Number(exc.id), exc.raised_by, supervisor, now]
+            `INSERT INTO wms_supervisor_approvals (exception_id, requestor, approver, approver_scope, step_up_ok, at, credential_kind, supervisor_email)
+             VALUES ($1,$2,$3,'pack.supervise',TRUE,$4,$5,$6)`,
+            [Number(exc.id), exc.raised_by, supervisor, now, credentialKind, emailUsed || null]
         );
+        // A good secret clears the failure counter for this supervisor.
+        await stepup.resetThrottleOn(client, supervisor);
         await client.query(`INSERT INTO wms_order_events (order_ref, type, detail, actor) VALUES ($1,'Exception resolved',$2,$3)`,
             [exc.order_ref, `${resolution}`, supervisor]);
         await ledgerDb.writeAudit(client, { actor: supervisor, action: 'wms.exception.resolve', entity: 'exception', entityKey: String(exc.id), detail: JSON.stringify({ resolution, raisedBy: exc.raised_by }) });
@@ -220,6 +256,18 @@ async function resolveException(dbPool, {
         // brute-force attempt against a supervisor secret has to be visible even
         // though the resolution rolled back.
         if (err && DENIAL_CODES.has(err.code)) {
+            if (err.code === 'WMS_BAD_CREDENTIALS') {
+                const state = await stepup.recordFailure(dbPool, supervisorUsername, { now, actor });
+                if (state) {
+                    err.attemptsLeft = state.remaining;
+                    err.lockedUntil = state.lockedUntil;
+                    if (state.lockedUntil) {
+                        err.message = `Supervisor credentials are incorrect, and the approval ceremony is now locked until ${state.lockedUntil}.`;
+                    } else if (state.remaining > 0) {
+                        err.message = `Supervisor credentials are incorrect. ${state.remaining} attempt${state.remaining === 1 ? '' : 's'} left before the ceremony is locked.`;
+                    }
+                }
+            }
             await recordDenial(dbPool, { exceptionId, supervisor: supervisorUsername, resolution, code: err.code, actor });
         }
         if (err && err.code && String(err.code).startsWith('WMS_')) throw err;
