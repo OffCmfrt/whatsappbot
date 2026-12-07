@@ -303,13 +303,17 @@ async function prepareAndCreateCreditNote({ shopifyOrder, orderId, returnItems, 
     try {
         const existing = await zohoService.searchCreditNotes({ reference_number: reference });
         if (existing.length > 0) {
-            console.log(`✅ Zoho ${returnType}: credit note for reference ${reference} already exists in Zoho (${existing[0].creditnote_id})`);
+            // The note is there; whether it did anything is a separate question.
+            const verdict = await settlementVerdictForExistingNote(existing[0], { reference, returnType });
+            console.log(`✅ Zoho ${returnType}: credit note for reference ${reference} already exists in Zoho (${existing[0].creditnote_id}) — ${verdict.creditNoteApplied ? 'applied' : `NOT applied: ${verdict.creditNoteSettlement}`}`);
             return {
                 success: true,
                 alreadyProcessed: true,
                 creditNoteId: existing[0].creditnote_id,
                 creditNoteTotal: parseFloat(existing[0].total) || 0,
-                customerId: existing[0].customer_id || null
+                customerId: existing[0].customer_id || null,
+                creditNoteApplied: verdict.creditNoteApplied,
+                creditNoteSettlement: verdict.creditNoteSettlement
             };
         }
     } catch (dedupeErr) {
@@ -442,19 +446,28 @@ async function prepareAndCreateCreditNote({ shopifyOrder, orderId, returnItems, 
                 // of documenting the same money a second time.
                 const openNote = already.openNotes
                     .find(cn => (parseFloat(cn.balance_amount ?? cn.balance) || 0) > 0.01);
+                // `raised` counts every note's TOTAL, applied or not, so an
+                // invoice can look fully credited while the money is still
+                // sitting on an open note. Re-driving that note is the only
+                // honest way to call this a success — and its verdict is what
+                // the ledger gets to say.
+                const settlement = {};
+                let reapplyVerdict = true;
                 if (openNote) {
-                    await ensureCreditNoteApplied({
+                    reapplyVerdict = await ensureCreditNoteApplied({
                         creditNote: openNote, fullInvoice,
-                        reference: openNote.reference_number || reference, returnType
+                        reference: openNote.reference_number || reference, returnType, settlement
                     });
                 }
-                console.log(`✅ Zoho ${returnType}: order #${String(orderId).replace(/^#/, '')} is already reversed on ${fullInvoice.invoice_number || fullInvoice.invoice_id} by ${already.notes.length} credit note(s) totalling ₹${raised.toFixed(2)} of ₹${invoiceTotal.toFixed(2)} — no new document${openNote ? ` (re-applied ${openNote.creditnote_number})` : ''}`);
+                console.log(`✅ Zoho ${returnType}: order #${String(orderId).replace(/^#/, '')} is already reversed on ${fullInvoice.invoice_number || fullInvoice.invoice_id} by ${already.notes.length} credit note(s) totalling ₹${raised.toFixed(2)} of ₹${invoiceTotal.toFixed(2)} — no new document${openNote ? ` (re-applied ${openNote.creditnote_number}: ${reapplyVerdict ? 'landed' : settlement.reason || 'refused'})` : ''}`);
                 return {
                     success: true,
                     alreadyProcessed: true,
                     creditNoteId: (openNote || already.notes[0]).creditnote_id,
                     creditNoteTotal: raised,
-                    customerId
+                    customerId,
+                    creditNoteApplied: reapplyVerdict,
+                    creditNoteSettlement: settlement.reason || 'already credited'
                 };
             }
             const headroom = Math.round((invoiceTotal - raised) * 100) / 100;
@@ -568,6 +581,75 @@ async function ensureCreditNoteApplied({ creditNote, fullInvoice, reference, ret
 }
 
 /**
+ * Verdict for a credit note that ALREADY existed in Books when this trigger ran
+ * (either dedupe branch: found by exact reference, or found by order+invoice
+ * while the invoice was already fully credited).
+ *
+ * "It exists" is not "it landed". An open note has credited nothing, and both
+ * dedupe branches used to return without any settlement field, so
+ * creditNoteLedgerOutcome could only see "nothing threw" and wrote `synced` —
+ * while the invoice kept its full balance and the return was invisible in Books.
+ * That is the whole of the "returns still aren't updating" report: verified on
+ * orders #74935 / #71784 / #71518 / #70732, where a repeat notification adopted
+ * an older open note and recorded it as a success. A row left claiming `synced`
+ * is also invisible to the hourly sweep, which walks `credit_unapplied` only, so
+ * the one case that was trivially fixable (an OVERDUE invoice with a matching
+ * note) never got its apply.
+ *
+ * Costs nothing when the note is closed. Reports in the same shape the create
+ * path already returns so the ledger helper needs no new branch.
+ *
+ * Never throws: a caller reaches it from inside the dedupe `try`, and a throw
+ * there is caught as "dedupe check failed" and falls through to creating a
+ * SECOND credit note for the same return. A throttled read therefore reports
+ * `false` with its reason, which the sweeper re-drives next tick.
+ */
+async function settlementVerdictForExistingNote(note, { reference, returnType, fullInvoice = null }) {
+    if (!note || !note.creditnote_id) {
+        return { creditNoteApplied: false, creditNoteSettlement: 'the existing note could not be read' };
+    }
+    const listedBalance = parseFloat(note.balance_amount ?? note.balance ?? note.total) || 0;
+    if (String(note.status || '').toLowerCase() === 'closed' || listedBalance <= 0.01) {
+        return { creditNoteApplied: true, creditNoteSettlement: 'already applied' };
+    }
+
+    // Open with money still unapplied: re-read it, because a list payload can
+    // lag an apply that happened since, then do the thing the first attempt
+    // either skipped or was refused.
+    let fresh = note;
+    try {
+        fresh = await zohoService.getCreditNote(note.creditnote_id) || note;
+    } catch (e) {
+        return { creditNoteApplied: false, creditNoteSettlement: `still open and could not be re-read (${e.message})` };
+    }
+    const balance = parseFloat(fresh.balance_amount ?? fresh.balance ?? fresh.total) || 0;
+    if (String(fresh.status || '').toLowerCase() === 'closed' || balance <= 0.01) {
+        return { creditNoteApplied: true, creditNoteSettlement: 'already applied' };
+    }
+
+    const invoiceId = fresh.invoice_id || note.invoice_id;
+    if (!invoiceId) {
+        return { creditNoteApplied: false, creditNoteSettlement: 'open and linked to no invoice' };
+    }
+    const target = (fullInvoice && fullInvoice.invoice_id === invoiceId)
+        ? fullInvoice
+        : await zohoService.getInvoice(invoiceId).catch(() => null);
+    if (!target) {
+        return { creditNoteApplied: false, creditNoteSettlement: 'open and its invoice could not be read' };
+    }
+
+    const settlement = {};
+    const applied = await ensureCreditNoteApplied({
+        creditNote: fresh, fullInvoice: target,
+        reference: fresh.reference_number || reference, returnType, settlement
+    });
+    return {
+        creditNoteApplied: applied,
+        creditNoteSettlement: settlement.reason || (applied ? 'applied' : 'unknown')
+    };
+}
+
+/**
  * What the returns ledger should claim after a credit note was raised.
  *
  * `synced` used to mean only "we called Zoho and nothing threw", which covered
@@ -592,7 +674,13 @@ function creditNoteLedgerOutcome(result) {
         const reason = result.creditNoteSettlement === 'invoice_settled'
             ? 'invoice already settled — a credit cannot be applied to it and nothing is paid out from here'
             : (result.creditNoteSettlement || 'apply rejected');
-        return { status: 'credit_unapplied', message: `Credit note raised but not applied: ${reason}` };
+        // A dedupe hit adopts a note an earlier trigger raised. Naming it keeps
+        // the row readable: nobody should have to guess why a "new" return has
+        // a credit note dated before it.
+        const what = result.alreadyProcessed
+            ? `existing credit note ${result.creditNoteId} still not applied`
+            : 'credit note raised but not applied';
+        return { status: 'credit_unapplied', message: `${what}: ${reason}` };
     }
     if (!result.creditNoteId && result.invoiceVoided) {
         return {
@@ -1078,11 +1166,24 @@ async function handleShopifyRefund(shopifyOrder, refundData) {
         });
 
         if (result.alreadyProcessed) {
+            // A Books-side dedupe hit used to be recorded as plain `synced` here,
+            // past the outcome helper entirely — so a re-delivered notification
+            // that adopted a still-open note retired the return as done. Same
+            // authority as the fresh-creation path below; only the message adds
+            // nothing when the note really did land.
+            const outcome = creditNoteLedgerOutcome(result);
             await dbAdapter.run(
-                `UPDATE zoho_returns SET status = ?, zoho_credit_note_id = ?, updated_at = NOW() WHERE id = ?`,
-                ['synced', result.creditNoteId || null, logResult.lastInsertRowid]
+                `UPDATE zoho_returns SET status = ?, zoho_credit_note_id = ?, error_message = ?, updated_at = NOW() WHERE id = ?`,
+                [outcome.status, result.creditNoteId || null, outcome.message, logResult.lastInsertRowid]
             );
-            return { success: true, alreadyProcessed: true, logId: logResult.lastInsertRowid, creditNoteId: result.creditNoteId };
+            return {
+                success: true,
+                alreadyProcessed: true,
+                logId: logResult.lastInsertRowid,
+                creditNoteId: result.creditNoteId,
+                status: outcome.status,
+                statusDetail: outcome.message
+            };
         }
 
         // Update return log
@@ -2050,9 +2151,11 @@ async function rebookExchangeReplacement({ orderId, logId, stored, originalItems
         // (seen on #64622: a paid ₹1,299 became ₹1,363.95 overdue).
         const reference = creditNoteReference(orderId, 'exchange');
         let creditNoteTotal = 0;
+        let bookedNote = null;
         try {
             const existingNotes = await zohoService.searchCreditNotes({ reference_number: reference });
-            creditNoteTotal = parseFloat(existingNotes[0]?.total) || 0;
+            bookedNote = existingNotes[0] || null;
+            creditNoteTotal = parseFloat(bookedNote?.total) || 0;
         } catch (cnErr) {
             console.warn(`⚠️ Zoho exchange: credit note ${reference} could not be read (${cnErr.message}) — re-lining without a ceiling`);
         }
@@ -2067,11 +2170,28 @@ async function rebookExchangeReplacement({ orderId, logId, stored, originalItems
         if (!replacementInvoice?.invoice_id) throw new Error('replacement invoice was not written');
         written.replacementInvoiceId = replacementInvoice.invoice_id;
         written.success = true;
+        // Re-lining the replacement says nothing about the ORIGINAL invoice, and
+        // this row was set to 'pending' on the way in — so an unconditional
+        // 'synced' here retired a swap whose credit note is still open, exactly
+        // the erase the dedupe guard was fixed to prevent. Ask the note.
+        const verdict = bookedNote
+            ? await settlementVerdictForExistingNote(bookedNote, {
+                reference, returnType: 'exchange', fullInvoice
+            })
+            : { creditNoteApplied: true, creditNoteSettlement: 'no booked note to check' };
+        const outcome = creditNoteLedgerOutcome({
+            success: true,
+            alreadyProcessed: !!bookedNote,
+            creditNoteId: bookedNote?.creditnote_id || null,
+            creditNoteApplied: verdict.creditNoteApplied,
+            creditNoteSettlement: verdict.creditNoteSettlement
+        });
+        written.status = outcome.status;
         await dbAdapter.run(
-            `UPDATE zoho_returns SET status = 'synced', zoho_exchange_invoice_id = ?, error_message = NULL, updated_at = NOW() WHERE id = ?`,
-            [replacementInvoice.invoice_id, logId]
+            `UPDATE zoho_returns SET status = ?, zoho_exchange_invoice_id = ?, error_message = ?, updated_at = NOW() WHERE id = ?`,
+            [outcome.status, replacementInvoice.invoice_id, outcome.message, logId]
         );
-        console.log(`✅ Zoho exchange: order #${orderId} replacement invoice ${replacementInvoice.invoice_id} re-lined with the size`);
+        console.log(`✅ Zoho exchange: order #${orderId} replacement invoice ${replacementInvoice.invoice_id} re-lined with the size${outcome.status === 'synced' ? '' : ` — credit note still unapplied (${outcome.message})`}`);
     } catch (err) {
         written.error = err.message;
         await dbAdapter.run(
@@ -3061,6 +3181,9 @@ module.exports = {
     invoiceIsSettled,
     creditNoteLedgerOutcome,
     ensureCreditNoteApplied,
+    // exported for the dedupe-hit test: a note that merely EXISTS in Books is
+    // not a note that credited anything.
+    settlementVerdictForExistingNote,
     getReturnStats,
     getReturnLog,
     // exported for the name-comparator test (tmp/test-tightname.js) — the fold

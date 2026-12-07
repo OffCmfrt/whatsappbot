@@ -351,6 +351,116 @@ async function check(name, fn) {
         assert.equal(invoice.balance, 0);
     });
 
+    console.log('\n4b️⃣ a dedupe hit must report whether the note actually credited anything');
+    // The production shape this section locks down: an earlier trigger raised a
+    // note that never landed, a repeat notification found it by reference, and
+    // the row was written `synced` — so the invoice kept its full balance and
+    // the sweep (which walks credit_unapplied) never looked again. #74935.
+    function seedOpenNote({ ref, total, status = 'open' }) {
+        const note = {
+            creditnote_id: 'CN-OLD', creditnote_number: 'CN/26-27/09974', reference_number: ref,
+            invoice_id: invoice.invoice_id, invoice_number: invoice.invoice_number,
+            status, total, balance: status === 'closed' ? 0 : total,
+            balance_amount: status === 'closed' ? 0 : total
+        };
+        notes.push(note);
+        return note;
+    }
+
+    await check('verdict helper: closed note costs no apply call', async () => {
+        reset({ settled: false });
+        const note = seedOpenNote({ ref: 'RET-66628-1', total: 1298, status: 'closed' });
+        const v = await zohoReturnService.settlementVerdictForExistingNote(note, { reference: 'RET-66628-1', returnType: 'return' });
+        assert.equal(v.creditNoteApplied, true);
+        assert.equal(calls.apply.length, 0, 'a settled note must not be re-applied');
+    });
+    await check('verdict helper: open note on a due invoice gets applied', async () => {
+        reset({ settled: false });
+        const note = seedOpenNote({ ref: 'RET-66628-1', total: 1298 });
+        const v = await zohoReturnService.settlementVerdictForExistingNote(note, { reference: 'RET-66628-1', returnType: 'return' });
+        assert.equal(v.creditNoteApplied, true, 'the invoice owed the money, so the credit lands');
+        assert.equal(calls.apply.length, 1);
+        assert.equal(invoice.balance, 0);
+        assert.equal(notes[0].status, 'closed');
+    });
+    await check('verdict helper: open note on a settled invoice says so', async () => {
+        reset({ settled: true });
+        const note = seedOpenNote({ ref: 'RET-66628-1', total: 1298 });
+        const v = await zohoReturnService.settlementVerdictForExistingNote(note, { reference: 'RET-66628-1', returnType: 'return' });
+        assert.equal(v.creditNoteApplied, false);
+        assert.equal(v.creditNoteSettlement, 'invoice_settled');
+        assert.equal(calls.apply.length, 0, 'Books would reject it; do not send a doomed write');
+    });
+    await check('verdict helper: note linked to no invoice is not a success', async () => {
+        reset({ settled: false });
+        const note = seedOpenNote({ ref: 'RET-66628-1', total: 1298 });
+        delete note.invoice_id;
+        notes[0] = note;
+        zohoService.getCreditNote = async () => ({ ...note });
+        const v = await zohoReturnService.settlementVerdictForExistingNote(note, { reference: 'RET-66628-1', returnType: 'return' });
+        assert.equal(v.creditNoteApplied, false);
+        assert.match(v.creditNoteSettlement, /no invoice/);
+    });
+
+    await check('reference dedupe on a DUE invoice returns the applied verdict', async () => {
+        reset({ settled: false });
+        seedOpenNote({ ref: 'RETP-66628', total: 1298 });
+        const result = await zohoReturnService.prepareAndCreateCreditNote({
+            shopifyOrder, orderId: '66628',
+            returnItems: [{ title: 'HENLEY - 001 (GREY) - M', sku: 'HENLEY-001-GREY-M', quantity: 1, price: 1199 }],
+            returnType: 'return', reference: 'RETP-66628'
+        });
+        assert.equal(result.alreadyProcessed, true);
+        assert.equal(result.creditNoteApplied, true);
+        assert.equal(notes.length, 1, 'no second note for the same reference');
+        assert.equal(invoice.balance, 0, 'and the existing one actually credited the invoice');
+        assert.equal(creditNoteLedgerOutcome(result).status, 'synced');
+    });
+    await check('reference dedupe on a SETTLED invoice is credit_unapplied, not synced', async () => {
+        reset({ settled: true });
+        seedOpenNote({ ref: 'RETP-66628', total: 1298 });
+        const result = await zohoReturnService.prepareAndCreateCreditNote({
+            shopifyOrder, orderId: '66628',
+            returnItems: [{ title: 'HENLEY - 001 (GREY) - M', sku: 'HENLEY-001-GREY-M', quantity: 1, price: 1199 }],
+            returnType: 'return', reference: 'RETP-66628'
+        });
+        assert.equal(result.alreadyProcessed, true);
+        assert.equal(result.creditNoteApplied, false);
+        const outcome = creditNoteLedgerOutcome(result);
+        assert.equal(outcome.status, 'credit_unapplied');
+        assert.match(outcome.message, /existing credit note CN-OLD still not applied/);
+    });
+
+    await check('order-level dedupe cannot call open notes a completed credit', async () => {
+        reset({ settled: true });
+        // Different reference, so only the order+invoice guard can see it. Its
+        // total alone already "covers" the invoice even though nothing landed.
+        seedOpenNote({ ref: 'RET-66628-1004540592372', total: 1298 });
+        const result = await zohoReturnService.prepareAndCreateCreditNote({
+            shopifyOrder, orderId: '66628',
+            returnItems: [{ title: 'HENLEY - 001 (GREY) - M', sku: 'HENLEY-001-GREY-M', quantity: 1, price: 1199 }],
+            returnType: 'return', reference: 'RET-66628-999'
+        });
+        assert.equal(result.alreadyProcessed, true);
+        assert.equal(result.creditNoteId, 'CN-OLD', 'the row adopts the older note');
+        assert.equal(result.creditNoteApplied, false, 'adopting it does not mean it credited anything');
+        assert.equal(notes.length, 1, 'and it must not stack a second full-amount note');
+        assert.equal(creditNoteLedgerOutcome(result).status, 'credit_unapplied');
+    });
+
+    await check('handleShopifyRefund no longer hard-writes synced for a dedupe hit', async () => {
+        reset({ settled: true });
+        seedOpenNote({ ref: 'RET-66628-777', total: 1298 });
+        await zohoReturnService.handleShopifyRefund(
+            { ...shopifyOrder },
+            { id: '777', refund_line_items: [{ line_item: { title: 'HENLEY - 001 (GREY) - M', sku: 'HENLEY-001-GREY-M', price: 1199 }, quantity: 1 }] }
+        );
+        const update = calls.update.find(u => /UPDATE zoho_returns/.test(u.sql));
+        assert.ok(update, 'the row is written back');
+        assert.equal(update.params[0], 'credit_unapplied');
+        assert.match(String(update.params[2]), /still not applied/);
+    });
+
     console.log('\n5️⃣ sweep — repairs what can be repaired, reports the rest');
     function stubCandidates(rows) {
         dbAdapter.query = async (sql) => {
