@@ -17,6 +17,7 @@
     "test:portal-thread": "node --test test/testPortalTicketThread.js",
     "test:suggest-desk": "node --test test/testSuggestReplyDesk.js",
     "test:zohoitems": "node test/testZohoItemResolver.js",
+    "test:zohoparity": "node test/testZohoInvoiceParity.js",
     "test:zohoreturns": "node test/testZohoReturnShipping.js",
     "test:returns-feed": "node --test test/testReturnsFeedCache.js",
     "test:zohocredit": "node test/testZohoCreditNoteSettlement.js",

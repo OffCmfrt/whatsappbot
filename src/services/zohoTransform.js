@@ -252,50 +252,111 @@ function breakBundleLineItems(lineItems, bundleMap) {
 const round2 = (n) => Math.round((parseFloat(n) || 0) * 100) / 100;
 
 /**
- * Mimic Zoho Books' tax-INCLUSIVE line arithmetic, verified against live
- * documents (OFF/26-27/62932: rate 933.00, discount 46.65 at 5% → amount
- * 884.02, tax 42.10). Books lifts the GST out of the inclusive rate to get a
- * pre-tax base, subtracts the line discount THERE, then re-applies the tax:
- *     taxable = round2(rate * qty / (1 + pct/100))
- *     base    = round2(taxable - discount)
- *     amount  = round2(base * (1 + pct/100))
- * So a discount written on the footing the customer actually paid (straight
- * off the inclusive rate) is over-applied by discount * pct/100 and the
- * document lands short. That shortfall — not rounding — is what used to grow
- * a visible "Rounding Adjustment" line on every discounted invoice.
+ * What one line contributes to a Zoho Books invoice grand total.
+ *
+ * Books' own arithmetic on a tax-INCLUSIVE discounted line has been measured
+ * behaving two different ways in this workspace, so no model may be assumed:
+ *   - up to Dec 03 2026 it lifted the GST out of the rate, subtracted the
+ *     discount from that PRE-TAX base and re-taxed it. OFF/26-27/62932 was
+ *     created at ₹2,652.06 from three ₹933.00 lines discounted ₹46.65 —
+ *     ₹6.99 under Σ(rate*qty - discount), and its first payment of ₹2,652.06
+ *     is the proof the shortfall was there at creation.
+ *   - from Dec 06 2026 it subtracts the discount straight off the inclusive
+ *     gross. Twelve of twelve sampled invoices report `total` equal to
+ *     Σ(rate*qty - discount) to the paisa — OFF/26-27/64328: 1,199.00 - 57.09
+ *     = 1,141.91, sub_total 1,087.53 = that / 1.05.
+ *
+ * The write path therefore uses Shopify's own discount figure (right under the
+ * behaviour Books shows today, and the only number defensible on a customer
+ * document) and Step 4.2 of zohoSyncService.js closes whatever the server
+ * actually reported against the Shopify net. Dividing every discount by
+ * (1 + GST%) — what this file did until Dec 05 — over-billed each discounted
+ * order by the tax on its discount: ₹2,838.46 across 232 orders.
  */
-function inclusiveLineAmount(rate, qty, discount, taxPct) {
-    const f = 1 + (parseFloat(taxPct) || 0) / 100;
-    const taxable = round2((parseFloat(rate) || 0) * (parseFloat(qty) || 1) / f);
-    const base = round2(taxable - (parseFloat(discount) || 0));
-    return round2(base * f);
+function zohoLineTotal(rate, qty, discount) {
+    return round2((parseFloat(rate) || 0) * (parseFloat(qty) || 1) - (parseFloat(discount) || 0));
 }
 
+const isAdjustmentRow = (l) => /^(rounding )?adjustment$/i.test(String(l && l.name || '').trim());
+
 /**
- * The discount to write on an inclusive line so the line bills exactly
- * (rate * qty - desiredDiscount), i.e. the amount the customer paid for it.
- * The closed form is desiredDiscount / (1 + pct/100); Books rounds each of its
- * three steps independently, so a paisa either side is searched for the value
- * that lands the amount exactly.
+ * Close a ₹`delta` gap between an invoice and the Shopify net by re-pricing
+ * its own lines. delta > 0 means Books bills LESS than the customer paid,
+ * < 0 means it bills MORE.
+ *
+ * Gaps move onto the discount column of real product lines: that figure is
+ * already a prorated judgement call, whereas a rate is a catalogue price and
+ * feeds stock valuation. Only when nothing is left to take back does an
+ * untaxed row get appended — and never a `rate = discount` pair, which is
+ * what the old code wrote whenever Books over-billed. That line nets to zero
+ * under both arithmetic models above, so it decorated the document while the
+ * over-billing survived it.
+ *
+ * Returns { line_items, moved } when a legal patch exists, null when the gap
+ * can only be reviewed.
  */
-function solveInclusiveDiscount(rate, qty, desiredDiscount, taxPct) {
-    const d0 = round2(desiredDiscount);
-    if (d0 <= 0) return 0;
-    const gross = round2((parseFloat(rate) || 0) * (parseFloat(qty) || 1));
-    if (gross <= 0) return 0;
-    const pct = parseFloat(taxPct) || 0;
-    // An untaxed line has nothing re-taxed, so Shopify's figure is already right.
-    if (pct <= 0) return d0;
-    const target = round2(gross - d0);
-    const seed = round2(d0 / (1 + pct / 100));
-    for (let step = 0; step <= 4; step++) {
-        const candidates = step === 0 ? [seed] : [round2(seed + step * 0.01), round2(seed - step * 0.01)];
-        for (const cand of candidates) {
-            if (cand < 0 || cand > gross) continue;
-            if (inclusiveLineAmount(rate, qty, cand, pct) === target) return cand;
+function planRepriceCorrection(lines, delta) {
+    // Books' detail response carries the GST identity of a line (hsn_or_sac,
+    // account_id, tax_id) and its line_item_id. A re-line that omits them can
+    // rewrite the HSN column of a tax invoice or duplicate the row, so they
+    // travel through untouched - only the discount is ever rewritten here.
+    const clone = (l) => {
+        const out = {
+            name: l.name,
+            description: l.description || l.name,
+            quantity: parseFloat(l.quantity) || 1,
+            rate: parseFloat(l.rate) || 0,
+            discount: round2(parseFloat(l.discount) || 0)
+        };
+        for (const keep of ['line_item_id', 'item_id', 'account_id', 'tax_id', 'tax_percentage', 'hsn_or_sac', 'unit', 'product_type', 'gst_rate']) {
+            if (l[keep] !== undefined && l[keep] !== null && l[keep] !== '') out[keep] = l[keep];
+        }
+        return out;
+    };
+    // Drop appended rows that net to nothing - they are leftovers of the old
+    // no-op auto-fix, not money.
+    const out = (lines || []).filter(l => !(isAdjustmentRow(l) && Math.abs(zohoLineTotal(l.rate, l.quantity, l.discount)) < 0.005)).map(clone);
+
+    let need = round2(delta);
+    const grossOf = (l) => round2(l.rate * l.quantity);
+    const sources = out
+        .filter(l => !isAdjustmentRow(l) && grossOf(l) > 0)
+        .sort((a, b) => need < 0
+            ? (grossOf(b) - b.discount) - (grossOf(a) - a.discount)   // most headroom first
+            : b.discount - a.discount);                               // most discount first
+
+    for (const l of sources) {
+        if (Math.abs(need) < 0.005) break;
+        if (need < 0) {
+            const give = Math.min(round2(grossOf(l) - l.discount), Math.abs(need));
+            if (give <= 0) continue;
+            l.discount = round2(l.discount + give);
+            need = round2(need + give);
+        } else {
+            const take = Math.min(l.discount, need);
+            if (take <= 0) continue;
+            l.discount = round2(l.discount - take);
+            need = round2(need - take);
         }
     }
-    return seed;
+
+    if (need > 0.005) {
+        // Nothing left to take back: add the gap as a real untaxed row. A
+        // price correction is not a supply, so it must not inherit the
+        // document's GST - the old one did and inflated the tax columns.
+        out.push({
+            name: 'Adjustment',
+            description: 'Shopify price alignment',
+            quantity: 1,
+            rate: round2(need),
+            discount: 0,
+            item_id: undefined
+        });
+        need = 0;
+    }
+    if (Math.abs(need) > 0.005) return null;
+
+    return { line_items: out, moved: round2(delta) };
 }
 
 /**
@@ -468,16 +529,15 @@ async function buildZohoInvoicePayload(shopifyOrder, sellerState) {
         // Log the transformation for debugging
         console.log(` Zoho name transform: "${item.name}" + variant "${item.variant || 'none'}" → "${name}"`);
 
-        // Books re-taxes a line discount (see solveInclusiveDiscount), so the
-        // prorated order-level share is converted to the figure that makes this
-        // line bill exactly what the customer paid. Writing Shopify's number
-        // verbatim is what shorted every discounted invoice by discount * GST%.
+        // Shopify's own prorated discount, written verbatim. Books subtracts a
+        // line discount straight off the tax-inclusive gross (see
+        // zohoLineTotal), so this is the figure that lands the document on what
+        // the customer paid. It used to be divided by (1 + GST%) on the belief
+        // that Books re-taxed it, which over-billed every discounted order by
+        // the tax on its discount.
         const lineTaxPct = round2((item.cgst_rate || 0) + (item.sgst_rate || 0) + (item.igst_rate || 0))
             || (item.gst_rate || 0);
-        const discount = solveInclusiveDiscount(item.rate, item.quantity, item.discount || 0, lineTaxPct);
-        if (discount !== round2(item.discount || 0)) {
-            console.log(` Discount footing: "${name}" ₹${round2(item.discount || 0).toFixed(2)} → ₹${discount.toFixed(2)} (${lineTaxPct}% is re-taxed by Books)`);
-        }
+        const discount = round2(item.discount || 0);
 
         return {
             name: name,
@@ -486,11 +546,10 @@ async function buildZohoInvoicePayload(shopifyOrder, sellerState) {
             quantity: item.quantity,
             rate: item.rate,
             discount: discount,
-            // Carried for the Step 5 parity simulation only. The sync service
-            // copies just cgst/sgst/igst into the payload and never gst_rate, so
-            // this changes nothing that reaches Books — but without it Step 5
-            // would simulate an untaxed line and "absorb" a residual six times
-            // too large.
+            // Carried for the ledger and the parity maths only. The sync
+            // service's payload map copies just cgst/sgst/igst, so this never
+            // reaches Books - it is here so a report can say what GST a line
+            // was billed at without re-deriving it from the catalogue.
             gst_rate: lineTaxPct
         };
     });
@@ -529,79 +588,40 @@ async function buildZohoInvoicePayload(shopifyOrder, sellerState) {
     // Step 5: Price parity — the document must land on Shopify's net TO THE
     // PAISE using only real product lines.
     //
-    // This step used to append a "Rounding Adjustment" line for any gap. That
-    // gap was never rounding: Books subtracts a line discount from the PRE-TAX
-    // part of an inclusive rate and re-taxes the result, so writing Shopify's
-    // discount verbatim shorted the total by discount * GST% and the phantom
-    // line papered over it. Step 3 now converts every discount, so what is left
-    // here is only the paise from Books rounding each line's steps separately.
+    // Σ(rate*qty - discount) is what Books reports today, so a prorated
+    // discount that sums to the order's total_discounts needs no correction at
+    // all; what is left here is the paise of proration drift and the cases
+    // where Shopify's own per-line allocations do not add up to
+    // total_discounts (a shipping discount, a manual order edit).
     const itemsGross = round2((shopifyOrder.line_items || [])
         .reduce((s, li) => s + (parseFloat(li.price) || 0) * (parseInt(li.quantity) || 1), 0));
     // Step 4.2 of the sync service compares Books' reported grand total against
     // exactly this figure, so it — not total_price — is the number to hit.
     const netTarget = round2(itemsGross - round2(parseFloat(shopifyOrder.total_discounts || 0)) + shippingAmount);
 
-    const lineTaxPctOf = (l) => round2(
-        (parseFloat(l.cgst_rate) || 0) + (parseFloat(l.sgst_rate) || 0) + (parseFloat(l.igst_rate) || 0)
-    ) || (parseFloat(l.gst_rate) || 0);
-
     // What Books will report for the document as currently built.
     const simulateTotal = (lines) => round2(lines.reduce((s, l) =>
-        s + inclusiveLineAmount(l.rate, l.quantity, l.discount, lineTaxPctOf(l)), 0));
+        s + zohoLineTotal(l.rate, l.quantity, l.discount), 0));
 
     const parity = { net_target: netTarget, predicted: simulateTotal(zohoLineItems) };
-    let residual = round2(netTarget - parity.predicted);
+    const residual = round2(netTarget - parity.predicted);
 
-    if (Math.abs(residual) > 0.001) {
-        // Absorb on the largest discounted line: that figure is already derived
-        // by proration, so a paisa moved there misleads far less than an extra
-        // line the customer reads as an accounting error. A band is searched
-        // because Books rounds each line independently.
-        let idx = -1;
-        zohoLineItems.forEach((l, i) => {
-            if (l.discount > 0 && (idx < 0 || l.discount > zohoLineItems[idx].discount)) idx = i;
-        });
-        if (idx >= 0) {
-            const target = zohoLineItems[idx];
-            const original = target.discount;
-            const pct = lineTaxPctOf(target);
-            const seed = round2(original - residual / (1 + pct / 100));
-            let hit = false;
-            for (let step = 0; step <= 20 && !hit; step++) {
-                const candidates = step === 0 ? [seed] : [round2(seed + step * 0.01), round2(seed - step * 0.01)];
-                for (const cand of candidates) {
-                    if (cand < 0) continue;
-                    target.discount = cand;
-                    if (simulateTotal(zohoLineItems) === netTarget) { hit = true; break; }
-                }
-            }
-            if (hit) {
-                parity.absorbed = { line: target.name, residual, discount: target.discount };
-                residual = 0;
-            } else {
-                target.discount = original;
-            }
+    if (Math.abs(residual) > 0.005) {
+        const plan = planRepriceCorrection(zohoLineItems, residual);
+        if (plan) {
+            // The planner may drop a net-zero adjustment row and always returns
+            // plain line objects, so rebuild in place to keep the array the
+            // caller holds.
+            zohoLineItems.splice(0, zohoLineItems.length, ...plan.line_items);
+            parity.absorbed = { residual, predicted_after: simulateTotal(zohoLineItems) };
+            console.log(` Price parity: ₹${residual.toFixed(2)} moved onto line discounts for order #${shopifyOrder.order_number || shopifyOrder.id}`);
+        } else {
+            // No legal line change closes it. Recorded here and re-measured
+            // against the server-reported total in Step 4.2; writing a fake
+            // row onto a customer document is not a fix.
+            parity.unreconciled = residual;
+            console.warn(`⚠️ Price parity: ₹${residual.toFixed(2)} on order #${shopifyOrder.order_number || shopifyOrder.id} cannot be closed on these lines`);
         }
-    }
-
-    // Last resort only: a gap no line can close (a manual Shopify discount, a
-    // native-integration override). Written tax-free, because a price correction
-    // is not a supply — the old line inherited the document's GST and inflated
-    // the tax columns while it was at it.
-    if (Math.abs(residual) > 0.001) {
-        parity.adjustment_line = residual;
-        zohoLineItems.push({
-            name: 'Adjustment',
-            description: 'Shopify price alignment',
-            quantity: 1,
-            rate: Math.abs(residual),
-            discount: residual < 0 ? Math.abs(residual) : 0,
-            // No tax on a price correction — it is not a product
-            gst_rate: 0,
-            cgst_rate: 0,
-            sgst_rate: 0,
-            igst_rate: 0
-        });
     }
 
     // Customer details
@@ -948,6 +968,10 @@ module.exports = {
     determineTaxType,
     correctTax,
     normalizeState,
+
+    // Amount arithmetic
+    zohoLineTotal,
+    planRepriceCorrection,
 
     // Payloads
     buildZohoInvoicePayload,
