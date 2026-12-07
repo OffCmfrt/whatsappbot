@@ -17,9 +17,12 @@
  *   2. re-reads each invoice and compares Books' REPORTED total against the
  *      Shopify net computed exactly the way the sync computes it,
  *   3. closes a real gap on the invoice's own lines (planRepriceCorrection),
- *   4. re-reads to PROVE the new total landed - a write that Books ignored is
+ *   4. releases any payment that would block that write (Books refuses a total
+ *      lower than a receipt already on the document),
+ *   5. re-reads to PROVE the new total landed - a write that Books ignored is
  *      reported, never assumed,
- *   5. rebalances the recorded payment so the invoice still settles to zero.
+ *   6. re-records the payment at the corrected figure, or restores it exactly
+ *      as found when the write fails.
  *
  * READ-ONLY BY DEFAULT. Nothing is written without --apply.
  *
@@ -105,35 +108,116 @@ function alreadyHandled(orderId) {
     return seen.has(String(orderId));
 }
 
-/** Money must follow the total: Books keeps a payment at the old figure. */
-async function rebalancePayments(invoiceId, invoice, expected, log) {
+async function listLivePayments(invoiceId, log) {
     const payments = await zohoService.getPayments(invoiceId).catch(e => { log.payment_error = `list: ${e.message}`; return null; });
-    if (!payments) return;
+    if (!payments) return null;
     const live = payments.filter(p => p.status !== 'in_transit' && !p.error);
-    const paidSum = r2(live.reduce((s, p) => s + (parseFloat(p.amount) || 0), 0));
-    if (Math.abs(paidSum - expected) <= TOLERANCE) { log.payments = `₹${paidSum} already matches`; return; }
-    if (paidSum === 0) { log.payments = 'unpaid invoice - total corrected, balance follows'; return; }
+    return { live, paidSum: r2(live.reduce((s, p) => s + (parseFloat(p.amount) || 0), 0)) };
+}
 
-    if (paidSum > expected) {
-        // Over-collected in Books: replace the payment set with one at the
-        // amount the customer actually paid. Deleting is the only way down -
-        // Zoho has no payment edit.
-        for (const p of live) {
-            try { await zohoService.deletePayment(p.payment_id); } catch (e) { log.payment_error = `delete ${p.payment_id}: ${e.message}`; return; }
+function paymentPayloadFor(invoiceId, invoice, amount, seed, label) {
+    const payload = buildCodPaymentPayload(invoiceId, amount, seed && seed.date || invoice.date || new Date().toISOString(), invoice.customer_id);
+    payload.payment_mode = (seed && seed.payment_mode) || 'online';
+    if (seed && seed.reference_number) payload.reference_number = seed.reference_number;
+    payload.description = label || (seed && seed.description) || `Prepaid Payment ₹${r2(amount).toFixed(2)}`;
+    return payload;
+}
+
+/**
+ * A recorded payment is a floor on the invoice total. Zoho answers
+ * "the payment entered is more than the total amount due" to any updateInvoice
+ * that would drop the total below it, so re-pricing a paid invoice downward
+ * means releasing the receipt FIRST - the canary on OFF/26-27/64328 failed
+ * exactly there. Nothing is deleted before it is snapshotted, because that
+ * receipt is the only proof the customer paid and a failed write has to leave
+ * the books exactly as it found them.
+ */
+async function releaseBlockingPayments(invoiceId, invoice, newTotal, log) {
+    const listed = await listLivePayments(invoiceId, log);
+    if (!listed) {
+        // Unreadable money on an invoice that clearly carries some: a partial
+        // delete would be unrecoverable, so it is review, not a guess.
+        const carriesMoney = /paid/i.test(String(invoice.status || ''))
+            || (r2(invoice.total) - r2(invoice.balance)) > TOLERANCE;
+        if (carriesMoney) {
+            log.kind = 'review';
+            log.reason = 'payment list unreadable on a paid invoice - refusing to re-price blind';
+            return { blocked: true, snapshot: [] };
         }
-        const payload = buildCodPaymentPayload(invoiceId, expected, invoice.date || new Date().toISOString(), invoice.customer_id);
-        payload.payment_mode = 'online';
-        payload.description = `Prepaid Payment — corrected to Shopify net ₹${expected.toFixed(2)}`;
-        try { const p = await zohoService.recordPayment(payload); log.payments = `re-recorded ₹${expected.toFixed(2)} (${p?.payment_id})`; }
-        catch (e) { log.payment_error = `record: ${e.message}`; }
-    } else {
-        const diff = r2(expected - paidSum);
-        const payload = buildCodPaymentPayload(invoiceId, diff, invoice.date || new Date().toISOString(), invoice.customer_id);
-        payload.payment_mode = 'online';
-        payload.description = `Adjustment payment — price parity backfill ₹${diff.toFixed(2)}`;
-        try { const p = await zohoService.recordPayment(payload); log.payments = `topped up ₹${diff.toFixed(2)} (${p?.payment_id})`; }
-        catch (e) { log.payment_error = `top-up: ${e.message}`; }
+        return { blocked: false, snapshot: [], paidSum: 0 };
     }
+    log.paid_before = listed.paidSum;
+    // Money at or under the corrected total cannot block the write.
+    if (!listed.live.length) return { blocked: false, snapshot: [], paidSum: 0 };
+    if (listed.paidSum <= newTotal + TOLERANCE) {
+        return { blocked: false, snapshot: [], paidSum: listed.paidSum, seed: listed.live[0] };
+    }
+
+    const snapshot = listed.live.map(p => ({
+        payment_id: p.payment_id, amount: r2(p.amount), date: p.date,
+        payment_mode: p.payment_mode, reference_number: p.reference_number,
+        description: p.description,
+    }));
+    const seed = snapshot.slice().sort((a, b) => b.amount - a.amount)[0];
+    const gone = [];
+    for (const p of snapshot) {
+        try {
+            await zohoService.deletePayment(p.payment_id);
+            gone.push(p);
+        } catch (e) {
+            // Put back what was already taken before bailing out.
+            for (const q of gone) {
+                await zohoService.recordPayment(paymentPayloadFor(invoiceId, invoice, q.amount, q))
+                    .catch(err => { log.payment_error = `restore ₹${q.amount}: ${err.message}`; });
+                await sleep(SLEEP_MS);
+            }
+            log.kind = 'failed';
+            log.reason = `payment delete refused (${e.message}) - total left untouched`;
+            return { blocked: true, snapshot: [] };
+        }
+        await sleep(SLEEP_MS);
+    }
+    log.payments_released = r2(gone.reduce((s, q) => s + q.amount, 0));
+    return { blocked: false, snapshot, paidSum: log.payments_released, seed };
+}
+
+/** Used only when the re-price failed: the receipt goes back as it was. */
+async function restoreReleasedPayments(invoiceId, invoice, released, log) {
+    let back = 0;
+    for (const q of released.snapshot) {
+        await zohoService.recordPayment(paymentPayloadFor(invoiceId, invoice, q.amount, q))
+            .catch(e => { log.payment_error = `restore ₹${q.amount}: ${e.message}`; });
+        back = r2(back + q.amount);
+        await sleep(SLEEP_MS);
+    }
+    if (released.snapshot.length) log.payments_restored = back;
+}
+
+/**
+ * Put the money back on the corrected total. One receipt replaces the set when
+ * they were released: these are prepaid orders, the customer paid a single
+ * amount, and a second receipt on an older invoice is itself an artefact of
+ * the broken guard rather than a real transaction.
+ */
+async function settlePayment(invoiceId, invoice, expected, released, log) {
+    const listed = await listLivePayments(invoiceId, log);
+    if (!listed) { log.payment_error = `payments unreadable after re-price (was ₹${expected.toFixed(2)})`; return; }
+    const gap = r2(expected - listed.paidSum);
+    if (Math.abs(gap) <= TOLERANCE) { log.payments = `₹${listed.paidSum.toFixed(2)} already matches`; return; }
+    if (listed.paidSum > expected + TOLERANCE) {
+        log.payment_error = `₹${listed.paidSum.toFixed(2)} recorded against a ₹${expected.toFixed(2)} total - manual`;
+        return;
+    }
+    const replaced = released.snapshot.length;
+    const label = replaced
+        ? `Prepaid Payment — corrected to Shopify net ₹${expected.toFixed(2)}`
+        : `Adjustment payment — price parity backfill ₹${gap.toFixed(2)}`;
+    try {
+        const p = await zohoService.recordPayment(paymentPayloadFor(invoiceId, invoice, gap, released.seed || listed.live[0], label));
+        log.payments = replaced
+            ? `replaced ${replaced} payment(s) of ₹${released.paidSum.toFixed(2)} with ₹${expected.toFixed(2)} (${p && p.payment_id})`
+            : `topped up ₹${gap.toFixed(2)} (${p && p.payment_id})`;
+    } catch (e) { log.payment_error = `record: ${e.message}`; }
 }
 
 async function handle(row) {
@@ -186,11 +270,18 @@ async function handle(row) {
     log.planned_lines = plan.line_items.map(l => `${(l.name || '').slice(0, 26)} q${l.quantity} @${r2(l.rate)} -${r2(l.discount)}`);
     if (!APPLY) { log.kind = 'would_fix'; return log; }
 
+    // The receipt comes off before the total goes down, and goes back on
+    // whether or not the write succeeded.
+    const released = await releaseBlockingPayments(row.zoho_invoice_id, invoice, expected, log);
+    if (released.blocked) return log;
+
     try {
         await zohoService.updateInvoice(row.zoho_invoice_id, { line_items: plan.line_items },
             'Backfill: align invoice total with the Shopify net');
     } catch (e) {
-        log.kind = 'failed'; log.reason = `updateInvoice: ${e.message}`;
+        await restoreReleasedPayments(row.zoho_invoice_id, invoice, released, log);
+        log.kind = 'failed';
+        log.reason = `updateInvoice: ${e.message}${log.payments_restored ? ` (₹${log.payments_restored.toFixed(2)} restored)` : ''}`;
         return log;
     }
 
@@ -202,12 +293,14 @@ async function handle(row) {
     log.after_balance = r2(after?.balance);
     log.residual = r2(expected - log.after_total);
     if (Math.abs(log.residual) > TOLERANCE) {
+        // Books kept its own total - the money goes back exactly as found.
+        await restoreReleasedPayments(row.zoho_invoice_id, after || invoice, released, log);
         log.kind = 'not_landed';
-        log.reason = `Books still reports ₹${log.after_total.toFixed(2)} against ₹${expected.toFixed(2)}`;
+        log.reason = `Books still reports ₹${log.after_total.toFixed(2)} against ₹${expected.toFixed(2)}${log.payments_restored ? ` (₹${log.payments_restored.toFixed(2)} restored)` : ''}`;
         return log;
     }
     log.kind = 'fixed';
-    await rebalancePayments(row.zoho_invoice_id, after, expected, log);
+    await settlePayment(row.zoho_invoice_id, after, expected, released, log);
     log.final_balance = r2((await zohoService.getInvoice(row.zoho_invoice_id))?.balance);
     return log;
 }
