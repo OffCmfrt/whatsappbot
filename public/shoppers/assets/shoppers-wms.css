@@ -1,0 +1,248 @@
+/* OFFCOMFRT WMS — theme (plan §16). Loads AFTER shoppers-hub.css so equal-
+ * specificity rules win without a single !important. The visual language is the
+ * existing Inventory Control Tower's: monochrome, black-on-white brand, hairlines,
+ * Inter body / Outfit headings / Archivo Narrow tabular numbers. Severity is
+ * expressed by shape and word, never hue (§16.2). Reuses .ict-card / .ict-tabs /
+ * .ict-btn where they already fit; adds the .wms-* shell chrome this needs. */
+
+:root {
+    /* tokens (§16.1) — mapped onto the hub's existing surface vocabulary */
+    --wms-bg: var(--inbox-bg, #080808);
+    --wms-panel: var(--inbox-panel, #0f0f0f);
+    --wms-raised: var(--inbox-raised, #141414);
+    --wms-line: var(--inbox-line, rgba(255, 255, 255, 0.10));
+    --wms-hairline: var(--mono-hairline, rgba(255, 255, 255, 0.08));
+    --wms-text: var(--inbox-text, #f4f4f4);
+    --wms-muted: var(--inbox-muted, #8a8a8a);
+    --wms-faint: var(--inbox-faint, #5a5a5a);
+    --wms-ease: var(--ease-premium, cubic-bezier(.16, 1, .3, 1));
+    --wms-sidebar-w: 264px;
+    --wms-mono: ui-monospace, Menlo, "Cascadia Mono", Consolas, monospace;
+}
+
+/* app grid: sidebar + body, sidebar sticky, body scrolls */
+#wmsApp {
+    display: flex;
+    align-items: stretch;
+    min-height: calc(100vh - 120px);
+    color: var(--wms-text);
+    font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+    gap: 0;
+}
+#wmsApp[hidden] { display: none; }
+#inventoryView #wmsApp { background: var(--wms-bg); }
+
+#wmsSidebar {
+    flex: 0 0 var(--wms-sidebar-w);
+    width: var(--wms-sidebar-w);
+    border-right: 1px solid var(--wms-line);
+    padding: 1.25rem .75rem;
+    position: sticky;
+    top: 0;
+    align-self: flex-start;
+    max-height: 100vh;
+    overflow: auto;
+    background: var(--wms-panel);
+}
+.wms-body { flex: 1 1 auto; min-width: 0; padding: 1.5rem 2rem .6rem; max-width: 1600px; }
+#wmsMain { display: block; }
+
+.wms-brand {
+    font-family: Outfit, Inter, sans-serif;
+    font-weight: 600;
+    font-size: 1.05rem;
+    letter-spacing: .02em;
+    padding: 0 .5rem 1rem;
+    color: var(--wms-text);
+}
+
+.wms-navgroup { margin-bottom: 1.1rem; }
+.wms-navgroup-title {
+    font-family: "Archivo Narrow", Inter, sans-serif;
+    text-transform: uppercase;
+    font-size: .72rem;
+    letter-spacing: .14em;
+    color: var(--wms-faint);
+    padding: 0 .5rem .35rem;
+}
+.wms-navlink {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .5rem;
+    padding: .46rem .6rem;
+    border-radius: 8px;
+    color: var(--wms-muted);
+    text-decoration: none;
+    font-size: .9rem;
+    border-left: 2px solid transparent;
+    transition: background .12s var(--wms-ease), color .12s var(--wms-ease);
+}
+.wms-navlink:hover { background: var(--wms-raised); color: var(--wms-text); }
+.wms-navlink.is-active {
+    background: var(--wms-raised);
+    color: #fff;
+    border-left-color: #fff;
+}
+.wms-nav-empty { color: var(--wms-faint); font-size: .85rem; padding: .5rem; }
+
+/* header toggle button (legacy ↔ WMS) */
+#wmsToggle {
+    font-family: Inter, sans-serif;
+    font-size: .8rem;
+    padding: .35rem .7rem;
+    border: 1px solid var(--wms-line);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--wms-text);
+    cursor: pointer;
+}
+#wmsToggle:hover { border-color: #fff; }
+
+/* KPI grid (§16.2 .ict-kpis): auto-fill, hairline gaps painted with the line token */
+.ict-kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 1px;
+    background: var(--wms-line);
+    border: 1px solid var(--wms-line);
+}
+.ict-kpi { background: var(--wms-panel); padding: .9rem 1rem; }
+.ict-kpi-value {
+    font-family: "Archivo Narrow", Inter, sans-serif;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    font-size: 1.5rem;
+    line-height: 1.1;
+}
+.ict-kpi-label { color: var(--wms-muted); font-size: .78rem; margin-top: .2rem; }
+.ict-kpi.is-bad .ict-kpi-value { border-bottom: 2px solid #fff; }
+.ict-kpi.is-warn .ict-kpi-value { border-bottom: 2px dotted #fff; }
+
+/* table (§16.2): horizontal scroll, tabular numbers, sticky header for big ledgers */
+.ict-tablewrap { overflow-x: auto; border: 1px solid var(--wms-line); }
+.wms-table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+.wms-table th, .wms-table td { padding: .5rem .7rem; border-bottom: 1px solid var(--wms-hairline); text-align: left; }
+.wms-table thead th {
+    position: sticky; top: 0; background: var(--wms-raised);
+    font-family: "Archivo Narrow", Inter, sans-serif; text-transform: uppercase;
+    letter-spacing: .08em; font-size: .72rem; color: var(--wms-muted);
+}
+.wms-table td.is-right, .wms-table th.is-right { text-align: right; font-variant-numeric: tabular-nums; }
+.wms-table tbody tr { cursor: default; }
+.wms-table tbody tr[role="button"], .wms-table tbody tr:hover { background: var(--wms-raised); }
+.wms-empty { padding: 1.5rem; color: var(--wms-muted); text-align: center; }
+
+/* badges + severity dots by shape (§16.2) */
+.wms-badge {
+    min-width: 20px; height: 20px; padding: 0 6px;
+    display: inline-flex; align-items: center; justify-content: center;
+    border: 1px solid #fff; border-radius: 999px;
+    font-size: .72rem; font-variant-numeric: tabular-nums; color: #fff;
+}
+.ict-dot { width: 10px; height: 10px; display: inline-block; }
+.ict-dot.is-ok { background: #fff; border-radius: 50%; }
+.ict-dot.is-warn { border: 1.5px solid #fff; border-radius: 50%; }
+.ict-dot.is-bad { background: #fff; border-radius: 0; }
+.ict-dot.is-neutral { border: 1px solid #fff; border-radius: 3px; }
+.ict-tag { border: 1px solid var(--wms-line); border-radius: 6px; padding: .1rem .4rem; font-size: .75rem; }
+
+/* dialog (§16.2): min(680px,94vw), header/body/footer zones, focus ring preserved */
+.wms-dialog {
+    width: min(680px, 94vw); border: 1px solid var(--wms-line); border-radius: 12px;
+    background: var(--wms-panel); color: var(--wms-text); padding: 0;
+}
+.wms-dialog::backdrop { background: rgba(0, 0, 0, .6); }
+.wms-dialog-head { display: flex; justify-content: space-between; align-items: center; padding: 1rem 1.2rem; border-bottom: 1px solid var(--wms-line); }
+.wms-dialog-head h3 { font-family: Outfit, sans-serif; font-weight: 600; margin: 0; }
+.wms-dialog-body { padding: 1.2rem; }
+.wms-dialog-foot { display: flex; gap: .6rem; justify-content: flex-end; padding: 1rem 1.2rem; border-top: 1px solid var(--wms-line); }
+.wms-close { background: transparent; border: none; color: var(--wms-muted); font-size: 1.4rem; cursor: pointer; line-height: 1; }
+
+/* buttons: reuse the hub's .ict-btn; danger = doubled left rule, never red (§16.2) */
+.ict-btn { font-family: Inter, sans-serif; padding: .5rem .9rem; border-radius: 8px; border: 1px solid var(--wms-line); background: var(--wms-raised); color: var(--wms-text); cursor: pointer; }
+.ict-btn.primary { background: #fff; color: #000; border-color: #fff; }
+.ict-btn.danger { box-shadow: inset 3px 0 0 #fff; }
+.ict-btn:disabled { opacity: .5; cursor: not-allowed; }
+
+/* toasts (§16.4) */
+.wms-toasts { position: fixed; right: 1rem; bottom: 1rem; display: flex; flex-direction: column; gap: .5rem; z-index: 3000; }
+.wms-toast { background: var(--wms-raised); border: 1px solid var(--wms-line); border-left: 3px solid #fff; border-radius: 8px; padding: .7rem 1rem; max-width: 340px; color: var(--wms-text); font-size: .88rem; }
+.wms-toast.is-bad { border-left: 3px double #fff; }
+.wms-toast.is-warn { border-left-style: dotted; }
+
+/* full overlay: scan-result banner, covers page, deliberate Enter (§16.4) */
+.wms-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, .85); display: flex; align-items: center; justify-content: center; z-index: 4000; color: #fff; }
+
+.wms-unavailable { max-width: 640px; }
+.wms-muted { color: var(--wms-muted); }
+
+/* Dashboard + Products screens (Phase 4B) */
+.wms-secttl { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin-bottom: .8rem; }
+.wms-secttl h3 { font-family: Outfit, sans-serif; font-weight: 600; margin: 0; }
+.wms-strip { margin-bottom: 1.25rem; }
+.wms-strip-title {
+    font-family: "Archivo Narrow", Inter, sans-serif; text-transform: uppercase;
+    letter-spacing: .12em; font-size: .74rem; color: var(--wms-faint); margin-bottom: .4rem;
+}
+.wms-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; margin-top: 1rem; }
+.wms-panels .ict-card { padding: 1rem; }
+.wms-panels h4 { font-family: Outfit, sans-serif; margin: 0 0 .6rem; font-size: .95rem; }
+.wms-panels .ict-card.is-bad h4 { border-bottom: 2px solid #fff; padding-bottom: .2rem; }
+.wms-toolbar { display: flex; gap: .5rem; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; }
+.ict-input {
+    font-family: Inter, sans-serif; font-size: .9rem; padding: .5rem .7rem;
+    background: var(--wms-raised); color: var(--wms-text); border: 1px solid var(--wms-line);
+    border-radius: 8px; min-width: 240px;
+}
+.wms-more { margin-top: .8rem; display: flex; gap: .6rem; align-items: center; color: var(--wms-muted); font-size: .85rem; }
+
+/* focus ring must never be removed — the scanner lands here (§16.3) */
+#wmsApp :focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+
+/* Phase 4D: report + settings + forecast framing (§16 monochrome — severity by shape/word) */
+.wms-section-title { font-family: Outfit, sans-serif; font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: var(--wms-muted); margin: 1.2rem 0 .6rem; }
+.wms-note { font-size: .85rem; color: var(--wms-muted); margin: .6rem 0; padding: .5rem .7rem; background: var(--wms-raised); border-left: 3px solid var(--wms-line); border-radius: 6px; }
+.wms-unavailable { padding: 1rem 1.1rem; background: var(--wms-raised); border: 1px solid var(--wms-line); border-radius: 10px; margin: .4rem 0; }
+.wms-unavailable-title { font-family: Outfit, sans-serif; font-weight: 600; margin-bottom: .3rem; }
+.wms-unavailable p { margin: 0; color: var(--wms-muted); font-size: .88rem; }
+.wms-report-head { display: flex; align-items: baseline; gap: .8rem; flex-wrap: wrap; margin-bottom: .8rem; }
+.wms-report-title { font-family: Outfit, sans-serif; font-size: 1.1rem; font-weight: 600; }
+.wms-report-meta { font-size: .8rem; color: var(--wms-muted); }
+.wms-report-actions { margin-left: auto; display: flex; gap: .5rem; }
+.wms-report-actions .ict-btn { font-family: Inter, sans-serif; font-size: .85rem; padding: .4rem .8rem; background: var(--wms-raised); color: var(--wms-text); border: 1px solid var(--wms-line); border-radius: 8px; cursor: pointer; }
+.wms-report-actions .ict-btn:hover { border-color: #fff; }
+
+/* Barcode labels three-tab screen (§14, plan §6) */
+.wms-tabs { display: flex; gap: .35rem; border-bottom: 1px solid var(--wms-line); margin-bottom: .9rem; flex-wrap: wrap; }
+.wms-tab { font-family: Inter, sans-serif; font-size: .86rem; padding: .5rem .9rem; background: transparent; color: var(--wms-muted); border: 1px solid transparent; border-bottom: none; border-radius: 8px 8px 0 0; cursor: pointer; }
+.wms-tab:hover { color: var(--wms-text); }
+.wms-tab.is-active { color: var(--wms-text); background: var(--wms-raised); border-color: var(--wms-line); font-weight: 600; }
+.wms-tabpanel { min-height: 3rem; }
+.wms-field { display: flex; flex-direction: column; gap: .2rem; margin: .5rem 0; }
+.wms-field label { font-size: .78rem; color: var(--wms-muted); }
+.wms-zpl { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .74rem; white-space: pre-wrap; word-break: break-all; background: var(--wms-raised); border: 1px solid var(--wms-line); border-radius: 8px; padding: .6rem; max-height: 14rem; overflow: auto; }
+
+/* Phase 6: packing station, video and integration states (§16 monochrome —
+   severity is carried by border SHAPE and the written word, never colour) */
+.wms-scanack { font-family: Outfit, sans-serif; font-size: .9rem; font-weight: 600; padding: .5rem .8rem; border-radius: 8px; background: var(--wms-raised); border: 1px solid var(--wms-line); min-height: 1.2rem; }
+.wms-scanack.is-ok { border: 2px solid #fff; }
+.wms-scanack.is-bad { border: 3px double #fff; text-transform: uppercase; letter-spacing: .03em; }
+.wms-scanack.is-muted { border-left: 3px dotted var(--wms-line); border-top: none; border-right: none; border-bottom: none; font-weight: 400; color: var(--wms-muted); }
+.wms-warnbox { margin-top: .5rem; padding: .7rem .9rem; border: 3px double #fff; border-radius: 10px; background: var(--wms-raised); }
+.wms-warnbox p { margin: 0 0 .6rem; font-size: .9rem; }
+.wms-videostrip { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin: .6rem 0; padding: .5rem .7rem; border: 1px dashed var(--wms-line); border-radius: 8px; }
+.wms-stop { padding: .9rem 1rem; border: 3px double #fff; border-radius: 10px; font-family: Outfit, sans-serif; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; margin: .6rem 0; }
+.wms-preview, .wms-player { width: 100%; max-width: 34rem; background: #000; border-radius: 8px; margin: .4rem 0; }
+.wms-state { font-size: .82rem; font-weight: 600; padding: .2rem .5rem; border-radius: 6px; border: 1px solid var(--wms-line); white-space: nowrap; }
+.wms-state.ok { border: 2px solid #fff; }
+.wms-state.warn { border: 1px dashed #fff; }
+.wms-state.bad { border: 3px double #fff; text-transform: uppercase; letter-spacing: .03em; }
+
+/* print: hide chrome, expand tables, stamp footer (§16.3) */
+@media print {
+    #wmsSidebar, #wmsToggle, .wms-toasts, .inv-header { display: none !important; }
+    .wms-body { max-width: none; padding: 0; }
+    .ict-tablewrap { overflow: visible; }
+    #wmsApp:after { content: "OFFCOMFRT WMS · " attr(data-generated); display: block; margin-top: 1rem; font-size: .7rem; }
+}

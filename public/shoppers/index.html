@@ -7,6 +7,8 @@
     <!-- Google Fonts: Outfit, Inter, Archivo Narrow -->
         <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;700&family=Inter:wght@400;500;600&family=Archivo+Narrow:wght@400;500;600;700&display=swap" rel="stylesheet">
         <link rel="stylesheet" href="/shoppers/assets/shoppers-hub.css?build=20261203-dupguard1">
+        <!-- WMS shell theme (plan section 16). Loads AFTER shoppers-hub.css on purpose. -->
+        <link rel="stylesheet" href="/shoppers/assets/shoppers-wms.css?v=20261206-wmsphase6b">
 </head>
 <body class="dark-theme">
     <!-- Login View -->
@@ -2023,6 +2025,15 @@
             </div>
         </div>
 
+        <!-- Phase 4A WMS shell. Coexists with the eight legacy Inventory Control
+             tabs below; the toggle is the clearly labelled access path. Default is
+             legacy so nothing an operator relies on changes until they opt in. -->
+        <div class="wms-toolbar"><button id="wmsToggle" type="button">Warehouse (WMS)</button></div>
+        <div id="wmsApp" hidden>
+            <aside id="wmsSidebar" aria-label="Warehouse navigation"></aside>
+            <div class="wms-body"><main id="wmsMain"></main></div>
+        </div>
+
         <nav id="ictTabs" class="ict-tabs" aria-label="Inventory control tower tabs">
             <button class="ict-tab active" data-tab="home">Command Center</button>
             <button class="ict-tab" data-tab="attention">Needs Attention</button>
@@ -2080,5 +2091,9 @@
     <script src="/shoppers/assets/shoppers-inventory-tower.js?v=20261024-forecast1"></script>
     <script src="/shoppers/assets/shoppers-stock-room.js?v=20261203-dupguard1"></script>
     <script src="/shoppers/assets/shoppers-ai-copilot-pro.js?v=1788900000"></script>
+    <!-- WMS shell (Phase 4A): scanner, then the reused count screen, then the shell. -->
+    <script src="/shoppers/assets/shoppers-wms-scanner.js?v=20261206-wmsphase6b"></script>
+    <script src="/shoppers/assets/shoppers-wms-counts.js?v=20261206-wmsphase6b"></script>
+    <script src="/shoppers/assets/shoppers-wms.js?v=20261206-wmsphase6b"></script>
 </body>
 </html>

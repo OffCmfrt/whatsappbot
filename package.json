@@ -21,7 +21,9 @@
     "test:zohoreturns": "node test/testZohoReturnShipping.js",
     "test:returns-feed": "node --test test/testReturnsFeedCache.js",
     "test:zohocredit": "node test/testZohoCreditNoteSettlement.js",
-    "test:phase1": "node test/testRedact.js && node test/testLogger.js && node test/testHealth.js"
+    "test:phase1": "node test/testRedact.js && node test/testLogger.js && node test/testHealth.js",
+    "test:wms": "node --test --test-concurrency=1 test/wms-*.test.js",
+    "test:wms:live": "node --test --test-concurrency=1 test/wms-db-live.test.js test/wms-phase5.test.js test/wms-phase6.test.js test/wms-read-side.test.js test/wms-reports.test.js test/wms-count-migration-upgrade.test.js"
   },
   "keywords": [
     "whatsapp",
