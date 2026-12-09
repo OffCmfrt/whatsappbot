@@ -9104,16 +9104,70 @@ async function queueBulkShopifyPush(deltas, reference, performedBy) {
             return { queued: false, scopeMissing: true, missingScopes: readiness.missingScopes, error: readiness.message };
         }
         const catalog = await shopifyService.getProductCatalog(false);
-        const { job, unmatched } = await sync.startDeltaPushJob({
+        const { job, unmatched, duplicates } = await sync.startDeltaPushJob({
             client: shopifyService, db: dbAdapter, catalog, deltas,
             reference: `${reference}_shopify_push`, performedBy,
         });
-        return { queued: job.total > 0, jobId: job.id, total: job.total, unmatched };
+        // Which picks the mirror could not write, named — the hub-side totals are
+        // already committed by the time this returns, so silence here is how a
+        // storefront quantity drifts without anyone noticing.
+        return { queued: job.total > 0, jobId: job.id, total: job.total, unmatched, duplicates };
     } catch (e) {
         console.error('[Bulk Shopify push] queue failed:', e.message);
         return { queued: false, error: e.message };
     }
 }
+
+// POST /api/admin/inventory/shopify-match-check
+// Bulk In/Out asks this while the "also set Shopify stock" toggle is on, so the
+// operator can see per pick whether the SKU has a live listing to write to.
+// Without it a move on a retired or renamed product reads as a successful
+// Shopify update and quietly is not. Read-only; the catalog comes from the
+// service's 10-minute cache, so this never triggers a fresh crawl per pick.
+router.post('/inventory/shopify-match-check', verifyToken, async (req, res) => {
+    try {
+        const sync = require('../services/shopifyInventorySync');
+        const shopifyService = require('../services/shopifyService');
+        const items = Array.isArray(req.body?.items) ? req.body.items : [];
+        if (!items.length) return res.json({ success: true, checked: 0, matched: {}, unmatched: [] });
+
+        let catalog = [];
+        try {
+            catalog = await shopifyService.getProductCatalog(false);
+        } catch (e) {
+            // No catalog read is not "nothing is listed": say so and let the
+            // operator decide, rather than flagging every pick as broken.
+            return res.json({
+                success: true, catalog_available: false, reason: e.message,
+                checked: items.length, matched: {}, unmatched: [],
+            });
+        }
+
+        const index = sync.indexCatalog(catalog);
+        const matched = {};
+        const unmatched = [];
+        for (const it of items) {
+            if (!it || !it.sku_key) continue;
+            const m = sync.matchHubRow(index, { sku_key: it.sku_key, product_name: it.product_name, size: it.size });
+            if (!m || !m.entry.variant.inventory_item_id) { unmatched.push(it.sku_key); continue; }
+            matched[it.sku_key] = {
+                via: m.via,
+                variant_id: m.entry.variant.id,
+                product_id: m.entry.product.id,
+                shopify_qty: Number(m.entry.variant.inventory) || 0,
+                shopify_title: m.entry.product.title,
+                variant_title: m.entry.variant.title,
+            };
+        }
+        res.json({
+            success: true, catalog_available: true, catalog_products: catalog.length,
+            checked: items.length, matched, unmatched,
+        });
+    } catch (error) {
+        console.error('Shopify match check error:', error);
+        res.status(500).json({ success: false, error: 'Failed to check Shopify matches: ' + error.message });
+    }
+});
 
 // GET /api/admin/inventory/shopify-sync/scopes - what may this app actually write?
 // ?force=1 re-probes past the 60s cache — use it right after granting a scope in
@@ -9288,7 +9342,7 @@ router.post('/inventory/shopify-sync/push/start', verifyToken, async (req, res) 
                     + '. Nothing has been written yet.',
             });
         }
-        const { job, unmatched } = await sync.startAbsolutePushJob({
+        const { job, unmatched, duplicates } = await sync.startAbsolutePushJob({
             client: shopifyService, db: dbAdapter, catalog, hubRows,
             selectedSkuKeys: skuKeys,
             reference: req.body?.reference || 'shopify_push',
@@ -9297,7 +9351,7 @@ router.post('/inventory/shopify-sync/push/start', verifyToken, async (req, res) 
         });
         res.json({
             success: true, jobId: job.id, total: job.total, skippedEqual: job.skipped,
-            unchanged: impact.unchanged, impact, unmatched, status: job.status,
+            unchanged: impact.unchanged, impact, unmatched, duplicates, status: job.status,
         });
     } catch (error) {
         console.error('Shopify push start error:', error);

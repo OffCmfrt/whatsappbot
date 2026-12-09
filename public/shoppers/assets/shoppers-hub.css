@@ -5263,7 +5263,9 @@ tr.ict-detail-row td { background: rgba(255,255,255,0.02); padding: 1rem 1.1rem;
 .sr-bulk-search-results {
     position: absolute; top: 100%; left: 0; right: 0; z-index: 10;
     background: #1a1a1a; border: 1px solid rgba(255,255,255,0.1); border-top: none; border-radius: 0 0 8px 8px;
-    max-height: 200px; overflow-y: auto; box-shadow: 0 12px 28px rgba(0,0,0,0.55);
+    /* Longer than the old 200px strip: the panel now opens on the whole SKU list, and a window
+       that shows four lines makes a 360-line catalogue look like a short one. */
+    max-height: 320px; overflow-y: auto; box-shadow: 0 12px 28px rgba(0,0,0,0.55);
 }
 .sr-search-result {
     display: flex; justify-content: space-between; align-items: center;
@@ -5279,6 +5281,17 @@ tr.ict-detail-row td { background: rgba(255,255,255,0.02); padding: 1rem 1.1rem;
    the row still being written, the badge says the stock figure spans more than one. */
 .sr-search-dup { margin-right: 0.6rem; padding: 0.1rem 0.4rem; border: 1px solid rgba(255,165,2,0.45); border-radius: 4px; color: #ffa502; background: rgba(255,165,2,0.1); font-size: 0.62rem; letter-spacing: 0.4px; white-space: nowrap; cursor: help; }
 .sr-search-empty { padding: 0.75rem 1rem; color: rgba(255,255,255,0.3); font-size: 0.8rem; }
+/* Sticky tally so a truncated list says so instead of reading as missing stock. */
+.sr-search-foot {
+    position: sticky; bottom: 0; display: flex; justify-content: space-between; align-items: center; gap: 0.75rem;
+    padding: 0.45rem 1rem; background: #141414; border-top: 1px solid rgba(255,255,255,0.08);
+    color: rgba(255,255,255,0.42); font-size: 0.62rem; letter-spacing: 0.5px; text-transform: uppercase;
+}
+.sr-search-foot button {
+    background: none; border: 1px solid rgba(255,255,255,0.18); border-radius: 4px; color: #fff;
+    font: inherit; letter-spacing: inherit; text-transform: inherit; padding: 0.18rem 0.5rem; cursor: pointer;
+}
+.sr-search-foot button:hover { border-color: rgba(255,255,255,0.45); background: rgba(255,255,255,0.06); }
 
 /* Bulk selected table */
 .sr-bulk-selected-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem; }
@@ -6956,10 +6969,22 @@ tr.ict-detail-row td { background: rgba(255,255,255,0.02); padding: 1rem 1.1rem;
 .sw-push-btn { background: linear-gradient(135deg, #9e6a03, #bb8009); color: #fff; font-weight: 600; border: none; }
 .sw-apply-btn:disabled, .sw-push-btn:disabled, .sw-recompute-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .sr-bulk-shopify-toggle {
-    display: flex; align-items: center; gap: 0.5rem; margin-top: 0.9rem;
+    display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.9rem;
     font-size: 0.78rem; color: rgba(255,255,255,0.7); cursor: pointer;
 }
 .sr-bulk-shopify-toggle input { accent-color: #238636; }
+/* Per-pick Shopify state. Roughly half the ledger has no live listing (retired
+   colourways, rows keyed from a handle that was later renamed), and a bulk move
+   on those changes the hub only — the operator has to see that before
+   confirming, not discover it when a stock count drifts. */
+.sr-bulk-sf {
+    display: block; margin-top: 0.2rem;
+    font-size: 0.6rem; letter-spacing: 0.5px; text-transform: uppercase;
+    color: rgba(35, 134, 54, 0.9);
+}
+.sr-bulk-sf:empty { display: none; }
+.sr-bulk-sf-off { color: #e3b341; }
+.sr-bulk-shopify-note { flex-basis: 100%; font-size: 0.66rem; color: rgba(255,255,255,0.5); }
 /* Shopify refused writes because the app lacks a scope: block the tab with
    instructions instead of letting the operator run a doomed push. */
 .sw-access-block {

@@ -40,6 +40,18 @@ function variantSkuKey(handle, variantTitle) {
     return vt ? `${h}-${vt}`.toLowerCase().replace(/\s+/g, '-') : h;
 }
 
+// Name-space key for the fallback tier below. Everything that is not a letter or
+// a digit is dropped, because the same garment is written "RAGLAN-001 (B)",
+// "RAGLAN 001 ( B )" and "raglan-001-b" across the hub, Shopify and Zoho, and a
+// space-preserving comparison silently fails to match.
+function normName(s) {
+    return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+function nameIndexKey(productName, size) {
+    return `${normName(productName)}|${normName(size)}`;
+}
+
 function inferCategory(productType) {
     const t = String(productType || '').toUpperCase();
     if (t.includes('SWEAT') || t.includes('HOODIE')) return 'SWEAT';
@@ -90,15 +102,27 @@ function evaluatePushReadiness(scopes) {
 function indexCatalog(catalog) {
     const byKey = new Map();
     const bySku = new Map();
+    const byName = new Map();
+    // Names that two different variants share are removed from the name tier
+    // entirely. A half-decided name match is how a BLACK row gets the stock of
+    // a WHITE one, so a tie is answered with "unmatched" and reported.
+    const nameClashes = new Set();
     for (const product of catalog || []) {
         for (const variant of product.variants || []) {
             const entry = { product, variant, skuKey: variantSkuKey(product.handle, variant.title) };
             byKey.set(entry.skuKey, entry);
             const sku = normKey(variant.sku);
             if (sku && !bySku.has(sku)) bySku.set(sku, entry);
+            // Same "Default Title means no variant name" rule variantSkuKey uses,
+            // so a single-variant listing is keyed |FREE rather than |defaulttitle.
+            const vTitle = variant.title && variant.title !== 'Default Title' ? variant.title : 'FREE';
+            const nk = nameIndexKey(product.title, vTitle);
+            if (nameClashes.has(nk)) continue;
+            if (byName.has(nk)) { byName.delete(nk); nameClashes.add(nk); continue; }
+            byName.set(nk, entry);
         }
     }
-    return { byKey, bySku };
+    return { byKey, bySku, byName };
 }
 
 function matchHubRow(index, hubRow) {
@@ -106,7 +130,41 @@ function matchHubRow(index, hubRow) {
     if (direct) return { entry: direct, via: 'key' };
     const viaSku = index.bySku.get(normKey(hubRow.sku_key));
     if (viaSku) return { entry: viaSku, via: 'sku' };
+    // A key miss is not proof the listing is gone. sku_key is a snapshot of
+    // whatever Shopify called the handle when the row was made, and renaming or
+    // duplicating a product (the white Henley still lives under
+    // `henley-001-b-copy`) orphans every hub row keyed from the old name — the
+    // edit then lands in the ledger and never reaches the storefront. Name+size
+    // is the only field both sides still agree on, so it resolves here, but only
+    // where it is unambiguous.
+    if (hubRow.product_name && hubRow.size && index.byName) {
+        const viaName = index.byName.get(nameIndexKey(hubRow.product_name, hubRow.size));
+        if (viaName) return { entry: viaName, via: 'name' };
+    }
     return null;
+}
+
+// One Shopify variant must have exactly one hub row writing to it. The wider name
+// tier makes collisions reachable — a row keyed from the old handle and a row
+// carrying the current title can both land on the same variant — and the stale
+// twin holds the number nobody cleared. So the claim is decided by the same rule
+// inventoryDupGuard uses (the most recently written row wins) and the loser is
+// reported rather than pushed.
+// claims: [{ hub, entry, iid, via }] → { winners, losers } keyed by hub sku_key.
+function dedupeVariantClaims(claims) {
+    const byVariant = new Map();
+    for (const c of claims) {
+        const prev = byVariant.get(c.entry.variant.id);
+        if (!prev || Date.parse(c.hub.updated_at) > Date.parse(prev.hub.updated_at)) byVariant.set(c.entry.variant.id, c);
+    }
+    const winners = new Map();
+    const losers = new Map();
+    for (const c of claims) {
+        const winner = byVariant.get(c.entry.variant.id);
+        if (winner === c) { winners.set(c.hub.sku_key, c); continue; }
+        losers.set(c.hub.sku_key, { winner, all: claims.filter(x => x.entry.variant.id === c.entry.variant.id) });
+    }
+    return { winners, losers };
 }
 
 /* ── pull plan: Shopify → hub ── */
@@ -222,6 +280,7 @@ function buildPushPlan(catalog, hubRows, totals, opts = {}) {
     });
     const index = indexCatalog(catalog);
     const rows = [];
+    const claims = [];
     let matched = 0;
     for (const hub of hubRows || []) {
         const m = matchHubRow(index, hub);
@@ -238,17 +297,33 @@ function buildPushPlan(catalog, hubRows, totals, opts = {}) {
                 hub_qty: Number(hub.quantity) || 0, shopify_qty: null, delta: null, action: 'no_inv_item', ...recency(hub) });
             continue;
         }
-        const shopifyQty = totals && totals.has(iid) ? (totals.get(iid) || 0) : (Number(entry.variant.inventory) || 0);
+        claims.push({ hub, entry, iid, via: m.via });
+    }
+    const { losers } = dedupeVariantClaims(claims);
+    for (const { hub, entry, iid, via } of claims) {
         const hubQty = Number(hub.quantity) || 0;
+        const dup = losers.get(hub.sku_key);
+        if (dup) {
+            // Same listing, different ledger row: pushing both would let row order
+            // decide the storefront figure, so only the live row is offered.
+            rows.push({
+                sku_key: hub.sku_key, product_name: hub.product_name, size: hub.size,
+                hub_qty: hubQty, shopify_qty: null, delta: null, action: 'blocked_duplicate',
+                existing_sku_key: dup.winner.hub.sku_key, variant_id: entry.variant.id,
+                duplicate_rows: dup.all.map(x => x.hub.sku_key), ...recency(hub),
+            });
+            continue;
+        }
+        const shopifyQty = totals && totals.has(iid) ? (totals.get(iid) || 0) : (Number(entry.variant.inventory) || 0);
         const delta = hubQty - shopifyQty;
         rows.push({
             sku_key: hub.sku_key, product_name: hub.product_name, size: hub.size,
             inventory_item_id: iid, variant_id: entry.variant.id, hub_qty: hubQty,
-            shopify_qty: shopifyQty, delta, matched_via: m.via, ...recency(hub),
+            shopify_qty: shopifyQty, delta, matched_via: via, ...recency(hub),
             action: delta === 0 ? 'equal' : delta > 0 ? 'increase' : 'decrease',
         });
     }
-    const counts = { increase: 0, decrease: 0, equal: 0, no_match: 0, no_inv_item: 0 };
+    const counts = { increase: 0, decrease: 0, equal: 0, no_match: 0, no_inv_item: 0, blocked_duplicate: 0 };
     for (const r of rows) counts[r.action] = (counts[r.action] || 0) + 1;
     const actionable = rows.filter(r => r.action === 'increase' || r.action === 'decrease');
     return {
@@ -279,15 +354,24 @@ async function planAbsolutePush({ client, catalog, hubRows, selectedSkuKeys }) {
     const wanted = selectedSkuKeys && selectedSkuKeys.length ? new Set(selectedSkuKeys.map(normKey)) : null;
     const matched = [];
     const unmatched = [];
+    const duplicates = [];
+    const claims = [];
     for (const hub of hubRows || []) {
         if (wanted && !wanted.has(normKey(hub.sku_key))) continue;
         const m = matchHubRow(index, hub);
         if (!m || !m.entry.variant.inventory_item_id) { unmatched.push(hub.sku_key); continue; }
+        claims.push({ hub, entry: m.entry });
+    }
+    const { losers } = dedupeVariantClaims(claims);
+    for (const { hub, entry } of claims) {
+        const dup = losers.get(hub.sku_key);
+        // Two ledger rows, one listing: only the live row's figure may be sent.
+        if (dup) { duplicates.push({ sku_key: hub.sku_key, existing_sku_key: dup.winner.hub.sku_key, product_name: hub.product_name, size: hub.size }); continue; }
         matched.push({
             sku_key: hub.sku_key, product_name: hub.product_name, size: hub.size,
-            inventory_item_id: m.entry.variant.inventory_item_id,
+            inventory_item_id: entry.variant.inventory_item_id,
             target: Number(hub.quantity) || 0,
-            cached_qty: Number(m.entry.variant.inventory) || 0,
+            cached_qty: Number(entry.variant.inventory) || 0,
         });
     }
     const svc = client || lazyDefaults().client;
@@ -313,7 +397,7 @@ async function planAbsolutePush({ client, catalog, hubRows, selectedSkuKeys }) {
         impact.units_removed += -t.delta;
         if (t.target === 0 && current > 0) impact.will_clear++;
     }
-    return { matched, unmatched, impact };
+    return { matched, unmatched, duplicates, impact };
 }
 
 /* ── pull apply: batched SQL, no per-SKU round trips ── */
@@ -745,7 +829,7 @@ async function startAbsolutePushJob({ client, db, catalog, hubRows, selectedSkuK
         inventory_item_id: t.inventory_item_id, delta: t.delta, target: t.target,
     }));
     const job = await runPushJob({ client, db, tasks, reference, performedBy, mode: 'absolute', direction: 'push' });
-    return { job, unmatched: prepared.unmatched, impact: prepared.impact };
+    return { job, unmatched: prepared.unmatched, duplicates: prepared.duplicates, impact: prepared.impact };
 }
 
 // Delta push: apply known deltas (Bulk In/Out) onto Shopify directly.
@@ -758,9 +842,20 @@ async function startDeltaPushJob({ client, db, catalog, deltas, reference, perfo
     const index = indexCatalog(catalog);
     const tasks = [];
     const unmatched = [];
+    const duplicates = [];
+    const claimedVariants = new Set();
     for (const d of deltas || []) {
-        const m = matchHubRow(index, { sku_key: d.sku_key });
+        // product_name + size travel with the delta so a hub row whose key went
+        // stale on a Shopify rename can still find its variant.
+        const m = matchHubRow(index, { sku_key: d.sku_key, product_name: d.product_name, size: d.size });
         if (!m || !m.entry.variant.inventory_item_id) { unmatched.push(d.sku_key); continue; }
+        if (claimedVariants.has(m.entry.variant.id)) {
+            // The picker groups these away, but a caller that hands us two rows for
+            // one listing must not have the second one overwrite the first.
+            duplicates.push(d.sku_key);
+            continue;
+        }
+        claimedVariants.add(m.entry.variant.id);
         const target = Number.isFinite(Number(d.target)) ? Number(d.target) : null;
         tasks.push({
             sku_key: d.sku_key, product_name: d.product_name, size: d.size,
@@ -771,7 +866,7 @@ async function startDeltaPushJob({ client, db, catalog, deltas, reference, perfo
     }
     const absolute = tasks.length > 0 && tasks.every(t => Number.isFinite(t.target));
     const job = await runPushJob({ client, db, tasks, reference, performedBy, mode: absolute ? 'absolute' : 'delta', direction: 'push_delta' });
-    return { job, unmatched };
+    return { job, unmatched, duplicates };
 }
 
 function lazyDefaults() {
@@ -795,9 +890,9 @@ async function getPushReadiness(client) {
 }
 
 module.exports = {
-    normKey, variantSkuKey, inferCategory, indexCatalog, matchHubRow,
+    normKey, normName, variantSkuKey, inferCategory, indexCatalog, matchHubRow, nameIndexKey,
     buildPullPlan, buildPushPlan, planAbsolutePush, applyPullPlan,
-    runPushJob, startAbsolutePushJob, startDeltaPushJob,
+    runPushJob, startAbsolutePushJob, startDeltaPushJob, dedupeVariantClaims,
     getJob, getActivePushJob, cancelJob, jobSnapshot, lazyDefaults,
     evaluatePushReadiness, getPushReadiness, REQUIRED_PUSH_SCOPES,
 };

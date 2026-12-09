@@ -39,6 +39,12 @@
         bulkNotes: '',
         bulkOutMode: false,   // false = Bulk In (add), true = Bulk Out (subtract)
         bulkPushShopify: localStorage.getItem('srBulkPushShopify') === '1', // mirror bulk moves to Shopify (lands on Projected)
+        bulkPickOpen: false,  // is the SKU picker panel meant to be visible?
+        bulkPickQuery: null,  // last painted query, so a new search restarts the paging
+        bulkPickLimit: 50,    // picker lines painted per page; the rest stays one click away
+        bulkShopify: {},      // sku_key -> Shopify listing info, or null when the SKU is not listed
+        bulkShopifyBusy: false,
+        loadingPromise: Promise.resolve(),
     };
 
     /* ── API ── */
@@ -53,33 +59,43 @@
     }
 
     /* ── data loading (only fetches when needed) ── */
-    async function loadInventory(force = false) {
-        if (SR.loading) return;
-        if (SR.loaded && !force) return; // memory smart — skip if already loaded
+    function loadInventory(force = false) {
+        // A second caller has to wait for the fetch in flight, not resolve against whatever the
+        // snapshot happened to hold a moment ago — that is how the bulk picker opened with an
+        // empty list while the request that fills it was still running.
+        if (SR.loading) return SR.loadingPromise.then(() => loadInventory(force));
+        if (SR.loaded && !force) return Promise.resolve(); // memory smart — skip if already loaded
         SR.loading = true;
-        try {
-            const data = await apiFetch('/api/admin/inventory/manual');
-            SR.allInventory = data.items || []; // full dataset for client-side filtering
-            SR.summary = data.summary || {};
-            SR.loaded = true;
-        } catch (e) {
-            console.error('Stock Room: load failed', e);
-            SR.allInventory = [];
-        }
-        SR.loading = false;
-        applyFiltersAndRender();
+        SR.loadingPromise = apiFetch('/api/admin/inventory/manual')
+            .then((data) => {
+                SR.allInventory = data.items || []; // full dataset for client-side filtering
+                SR.summary = data.summary || {};
+                SR.loaded = true;
+            })
+            .catch((e) => {
+                console.error('Stock Room: load failed', e);
+                // Keep the last good snapshot. Clearing it would empty both the table and the
+                // bulk picker on one blip, and the operator cannot tell that from having no stock.
+                // Say so instead, since the numbers on screen are now known to be stale.
+                if ((SR.allInventory || []).length) showToast('Refresh failed — showing the last loaded stock figures', 'error');
+                SR.loaded = false;
+            })
+            .finally(() => {
+                SR.loading = false;
+                applyFiltersAndRender();
+            });
+        return SR.loadingPromise;
     }
 
     /* ── client-side filter + sort + render (instant, no API call) ── */
     function applyFiltersAndRender() {
-        const q = (SR.filter || '').toLowerCase();
         let items = SR.allInventory || [];
-        if (q) {
-            items = items.filter(i =>
-                (i.product_name || '').toLowerCase().includes(q) ||
-                (i.sku_key || '').toLowerCase().includes(q) ||
-                (i.size || '').toLowerCase().includes(q)
-            );
+        // Same folded token match as the bulk picker, so a product that is findable in one box is
+        // findable in the other — the sheet stores "SLUB  FULL SLEEVE" with a doubled space and no
+        // operator types that.
+        const tokens = srFold(SR.filter).split(' ').filter(Boolean);
+        if (tokens.length) {
+            items = items.filter(i => tokens.every(t => srSearchHay(i).includes(t)));
         }
         if (SR.categoryFilter) {
             items = items.filter(i => i.category === SR.categoryFilter);
@@ -301,7 +317,7 @@
             if (f === 'diff') rows = rows.filter(r => swActionable('push', r.action));
             else if (f === 'up') rows = rows.filter(r => r.action === 'increase');
             else if (f === 'down') rows = rows.filter(r => r.action === 'decrease');
-            else if (f === 'unmatched') rows = rows.filter(r => r.action === 'no_match' || r.action === 'no_inv_item');
+            else if (f === 'unmatched') rows = rows.filter(r => r.action === 'no_match' || r.action === 'no_inv_item' || r.action === 'blocked_duplicate');
         }
         const q = (side.search || '').toLowerCase();
         if (q) rows = rows.filter(r =>
@@ -384,7 +400,7 @@
                 SW.busy = false; swRender(); return;
             }
             if (!res.ok || !d.success) throw new Error(d.error || `HTTP ${res.status}`);
-            if (d.unmatched?.length) SW.lastResult = { kind: 'warn', html: `${d.unmatched.length} hub SKU(s) had no Shopify match and were skipped` };
+            if (d.unmatched?.length) SW.lastResult = { kind: 'warn', html: `${d.unmatched.length} hub SKU(s) had no Shopify match and were skipped${d.duplicates?.length ? ` · ${d.duplicates.length} more were duplicate rows of a SKU already pushed` : ''}` };
             if (d.total === 0 || d.status === 'done') {
                 SW.lastResult = { kind: 'ok', html: `Nothing to push — Shopify already holds the hub quantity for all ${keys.length} selected SKU(s)` };
                 SW.busy = false; swRender(); return;
@@ -878,14 +894,18 @@
         if (commit) { const el = bulkProjInput(skuKey); if (el) el.value = isOut ? curQty - item.qty : curQty + item.qty; }
     }
 
-    function openBulkModal(outMode = false) { SR.bulkItems = []; SR.bulkSearch = ''; SR.bulkReference = ''; SR.bulkNotes = ''; SR.bulkOutMode = !!outMode; renderBulkModal(true); updateBulkModalChrome(); const m = document.getElementById('srBulkModal'); if (m) m.style.display = 'flex'; refreshBulkSnapshot(); }
+    function openBulkModal(outMode = false) { SR.bulkItems = []; SR.bulkSearch = ''; SR.bulkReference = ''; SR.bulkNotes = ''; SR.bulkOutMode = !!outMode; SR.bulkPickOpen = true; SR.bulkPickQuery = null; SR.bulkPickLimit = BULK_PICK_PAGE; SR.bulkShopify = {}; renderBulkModal(true); updateBulkModalChrome(); const m = document.getElementById('srBulkModal'); if (m) m.style.display = 'flex'; refreshBulkSnapshot(); }
 
     // Stock Room caches its snapshot across tab switches (memory smart), so CURRENT would otherwise
     // show whatever the DB said when the tab first opened. Re-fetch and repaint the cells in place.
     function refreshBulkSnapshot() {
         // Derived cells only — repainting the results panel here would make it reappear over the
-        // table on its own. It is recomputed from the fresh snapshot whenever it is reopened.
-        return loadInventory(true).then(refreshBulkDerived);
+        // table on its own. The exception is a panel the operator already opened: a modal brought up
+        // during the first fetch must fill in once the rows land instead of sitting on "no SKUs".
+        return loadInventory(true).then(() => {
+            refreshBulkDerived();
+            if (SR.bulkPickOpen) handleBulkSearch(SR.bulkSearch);
+        });
     }
     function closeBulkModal() { const m = document.getElementById('srBulkModal'); if (m) m.style.display = 'none'; }
 
@@ -943,7 +963,7 @@
                                 const bounds = projBounds(curQty, isOut);
                                 const maxHint = isOut ? `<span class="sr-bulk-max" data-sr-bulk-maxh="${esc(b.sku_key)}" title="Max: ${curQty}">max ${curQty}</span>` : '';
                                 return `<tr>
-                                    <td class="sr-bulk-product">${esc(b.product_name)}</td>
+                                    <td class="sr-bulk-product">${esc(b.product_name)}<span class="sr-bulk-sf" data-sr-bulk-sf="${esc(b.sku_key)}"></span></td>
                                     <td class="sr-bulk-size">${esc(b.size)}</td>
                                     <td class="sr-bulk-current" data-sr-bulk-cur="${esc(b.sku_key)}">${num(curQty)}</td>
                                     <td><input type="number" min="1" ${isOut ? `max="${curQty}"` : ''} value="${b.qty}" class="sr-bulk-qty-input" data-sr-bulk-qty="${esc(b.sku_key)}">${maxHint}</td>
@@ -967,20 +987,25 @@
                 <label class="sr-bulk-shopify-toggle">
                     <input type="checkbox" id="srBulkShopify" ${SR.bulkPushShopify ? 'checked' : ''}>
                     Also set Shopify stock to these Projected figures
+                    <span class="sr-bulk-shopify-note" id="srBulkShopifyNote"></span>
                 </label>
             </div>`;
 
         const searchInput = modal.querySelector('#srBulkSearch');
         if (searchInput) {
-            searchInput.addEventListener('input', (e) => { SR.bulkSearch = e.target.value; handleBulkSearch(e.target.value); });
+            searchInput.addEventListener('input', (e) => { SR.bulkSearch = e.target.value; SR.bulkPickOpen = true; handleBulkSearch(e.target.value); });
             // The results panel floats over the Selected SKUs table, so a rebuild leaves it closed.
             // Bound to click rather than focus so the programmatic focus() below does not reopen it.
-            searchInput.addEventListener('click', () => handleBulkSearch(SR.bulkSearch));
+            searchInput.addEventListener('click', () => { SR.bulkPickOpen = true; handleBulkSearch(SR.bulkSearch); });
             searchInput.addEventListener('keydown', (e) => {
-                if (e.key === 'Escape') { handleBulkSearch(''); searchInput.blur(); }
+                if (e.key === 'Escape') { closeBulkPick(); searchInput.blur(); }
             });
             if (focusSearch) searchInput.focus();
         }
+        // Picking a SKU rebuilds the body, which used to wipe the panel and drop the operator back
+        // on an empty box mid-pick. Repaint the same query so the rest of the list stays in reach.
+        if (SR.bulkPickOpen) handleBulkSearch(SR.bulkSearch);
+        checkBulkShopify();
     }
 
     // Patch only the derived cells in place. A full renderBulkModal() per keystroke rebuilds
@@ -1020,42 +1045,144 @@
         });
     }
 
-    function handleBulkSearch(query) {
-        const container = document.getElementById('srBulkSearchResults');
-        if (!container) return;
-        if (!query || query.length < 2) { container.innerHTML = ''; return; }
-        const q = query.toLowerCase();
-        const matches = (SR.allInventory || []).filter(i =>
-            !SR.bulkItems.find(b => b.sku_key === i.sku_key) &&
-            (i.product_name.toLowerCase().includes(q) || i.sku_key.toLowerCase().includes(q) || i.size.toLowerCase().includes(q))
-        );
+    // Half the Stock Room ledger has no live Shopify listing — retired colourways
+    // and rows keyed from a handle that was later renamed. A bulk move on those
+    // used to report "push started" while quietly skipping them, so the mirror
+    // now asks which picks resolve to a variant and says so before anything is
+    // written. Only runs with the toggle on: editing the ledger alone should not
+    // pay for a catalog read.
+    function checkBulkShopify(force = false) {
+        const modal = document.getElementById('srBulkModal');
+        if (!modal || !SR.bulkPushShopify) { paintBulkShopify(); return Promise.resolve(); }
+        const pending = SR.bulkItems.filter(b => force || !(b.sku_key in SR.bulkShopify));
+        if (SR.bulkShopifyBusy || !pending.length) { paintBulkShopify(); return Promise.resolve(); }
+        SR.bulkShopifyBusy = true;
+        paintBulkShopify();
+        return apiFetch('/api/admin/inventory/shopify-match-check', {
+            method: 'POST',
+            body: JSON.stringify({ items: pending.map(b => ({ sku_key: b.sku_key, product_name: b.product_name, size: b.size })) })
+        }).then((d) => {
+            if (!d || d.success === false || d.catalog_available === false) return;
+            const matched = d.matched || {};
+            pending.forEach(b => { SR.bulkShopify[b.sku_key] = matched[b.sku_key] || null; });
+        }).catch(() => {
+            // A failed check must not read as "not listed" — drop the answers and
+            // let the apply response report the truth afterwards.
+            pending.forEach(b => { delete SR.bulkShopify[b.sku_key]; });
+        }).finally(() => { SR.bulkShopifyBusy = false; paintBulkShopify(); });
+    }
+
+    // Patched in place for the same reason as refreshBulkDerived: a full rebuild
+    // mid-edit throws the operator out of the quantity field they are typing in.
+    function paintBulkShopify() {
+        const modal = document.getElementById('srBulkModal');
+        if (!modal) return;
+        modal.querySelectorAll('[data-sr-bulk-sf]').forEach(cell => {
+            const info = SR.bulkShopify[cell.dataset.srBulkSf];
+            cell.className = 'sr-bulk-sf';
+            if (!SR.bulkPushShopify || info === undefined) { cell.textContent = ''; return; }
+            if (info === null) { cell.textContent = 'no Shopify listing'; cell.className = 'sr-bulk-sf sr-bulk-sf-off'; return; }
+            cell.textContent = `Shopify ${num(info.shopify_qty)} · listed`;
+            cell.title = `${info.shopify_title}${info.variant_title ? ' · ' + info.variant_title : ''} (matched by ${info.via})`;
+        });
+        const note = modal.querySelector('#srBulkShopifyNote');
+        if (!note) return;
+        if (!SR.bulkPushShopify) { note.textContent = ''; return; }
+        const checked = SR.bulkItems.filter(b => b.sku_key in SR.bulkShopify);
+        const missing = checked.filter(b => SR.bulkShopify[b.sku_key] === null);
+        note.textContent = SR.bulkShopifyBusy ? 'checking Shopify listings…'
+            : missing.length ? `${missing.length} of ${SR.bulkItems.length} pick(s) have no Shopify listing — they will change the ledger only`
+                : checked.length === SR.bulkItems.length && SR.bulkItems.length
+                    ? `all ${SR.bulkItems.length} pick(s) map to a live Shopify listing`
+                    : '';
+    }
+
+    // The picker used to need two characters and then cut the list at 15 lines with no mention of
+    // the cut, so a broad query ("001", "wa", "henley") silently reported the first fifteen SKUs in
+    // alphabetical order and looked like a missing-item bug. Matching is now token based with
+    // punctuation and spacing folded away on both sides — the sheet writes "SLUB  FULL SLEEVE ACID
+    // WASH" and "WAFFLE - 001 ( W )", the operator types "slub full sleeve wash" — and every match
+    // stays reachable through paging.
+    const BULK_PICK_PAGE = 50;
+
+    function srFold(s) {
+        return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+
+    function srSearchHay(i) {
+        // spaced form catches words typed in any order, tight form catches "fullsleeve" and a
+        // size written inside brackets "(W)".
+        const parts = [srFold(i.product_name), srFold(i.sku_key), srFold(i.size)];
+        return parts.join(' ') + ' ' + parts.map(p => p.replace(/\s+/g, '')).join(' ');
+    }
+
+    function bulkPickMatches(query) {
+        const tokens = srFold(query).split(' ').filter(Boolean);
+        const already = new Set(SR.bulkItems.map(b => b.sku_key));
         // Collapse duplicate rows before listing: one line per product+size, aimed at the
         // row that is still being written, showing the stock across every row so the
         // operator is never asked to choose between two numbers for the same shirt.
         const groups = new Map();
-        for (const i of matches) {
+        for (const i of SR.allInventory || []) {
+            if (already.has(i.sku_key)) continue;
+            if (tokens.length && !tokens.every(t => srSearchHay(i).includes(t))) continue;
             const k = srNameSizeKey(i.product_name, i.size);
             if (!groups.has(k)) groups.set(k, []);
             groups.get(k).push(i);
         }
-        const picks = [...groups.values()]
+        return [...groups.values()]
             .map(rows => ({ row: srLiveRow(rows), rows }))
             .sort((a, b) => String(a.row.product_name).localeCompare(String(b.row.product_name))
-                || String(a.row.size).localeCompare(String(b.row.size)))
-            .slice(0, 15);
-        container.innerHTML = picks.length === 0
-            ? '<div class="sr-search-empty">No matching SKUs found</div>'
-            : picks.map(({ row: i, rows }) => {
-                const dup = rows.length > 1;
-                const total = rows.reduce((s, r) => s + (Number(r.quantity) || 0), 0);
-                const detail = rows.map(r => `${r.sku_key}: ${num(r.quantity)}u`).join('\n');
-                return `<div class="sr-search-result" data-sr="bulk-add" data-sku="${esc(i.sku_key)}">
-                    <span class="sr-search-name">${esc(i.product_name)}</span>
-                    <span class="sr-search-size">${esc(i.size)}</span>
-                    ${dup ? `<span class="sr-search-dup" title="${rows.length} rows hold this product + size\n${esc(detail)}\nWrites go to ${esc(i.sku_key)}">⚠ ${rows.length} rows</span>` : ''}
-                    <span class="sr-search-stock ${total <= (i.reorder_level || 0) ? 'sr-reorder' : ''}">${num(total)} in stock</span>
-                </div>`;
-            }).join('');
+                || String(a.row.size).localeCompare(String(b.row.size)));
+    }
+
+    function closeBulkPick() {
+        SR.bulkPickOpen = false;
+        const container = document.getElementById('srBulkSearchResults');
+        if (container) container.innerHTML = '';
+    }
+
+    function handleBulkSearch(query) {
+        const container = document.getElementById('srBulkSearchResults');
+        if (!container) return;
+        if (!SR.bulkPickOpen) { container.innerHTML = ''; return; }
+        // A rebuild for the same query is a pick, not a new search — keep the operator's scroll
+        // position so working down a long list does not jump back to the top on every add.
+        const keepScroll = SR.bulkPickQuery === query;
+        const prevScroll = container.scrollTop;
+        // A new query restarts the paging; clicking Show more keeps the operator's place.
+        if (SR.bulkPickQuery !== query) { SR.bulkPickQuery = query; SR.bulkPickLimit = BULK_PICK_PAGE; }
+        const picks = bulkPickMatches(query);
+        const total = picks.length;
+        const shown = picks.slice(0, SR.bulkPickLimit);
+        const typed = srFold(query);
+
+        if (total === 0) {
+            container.innerHTML = `<div class="sr-search-empty">${(SR.allInventory || []).length
+                ? 'No matching SKUs found'
+                : 'No SKUs loaded — close this box and tap Refresh'}</div>`;
+            return;
+        }
+
+        const footer = `<div class="sr-search-foot">
+            <span>${typed ? `showing ${shown.length} of ${num(total)} matches` : `all ${num(total)} SKUs`} · type to narrow</span>
+            ${total > shown.length
+                ? `<button type="button" data-sr="bulk-more">show ${num(Math.min(BULK_PICK_PAGE, total - shown.length))} more</button>`
+                : ''}
+        </div>`;
+
+        container.innerHTML = shown.map(({ row: i, rows }) => {
+            const dup = rows.length > 1;
+            const totalUnits = rows.reduce((s, r) => s + (Number(r.quantity) || 0), 0);
+            const detail = rows.map(r => `${r.sku_key}: ${num(r.quantity)}u`).join('\n');
+            return `<div class="sr-search-result" data-sr="bulk-add" data-sku="${esc(i.sku_key)}">
+                <span class="sr-search-name">${esc(i.product_name)}</span>
+                <span class="sr-search-size">${esc(i.size)}</span>
+                ${dup ? `<span class="sr-search-dup" title="${rows.length} rows hold this product + size\n${esc(detail)}\nWrites go to ${esc(i.sku_key)}">⚠ ${rows.length} rows</span>` : ''}
+                <span class="sr-search-stock ${totalUnits <= (i.reorder_level || 0) ? 'sr-reorder' : ''}">${num(totalUnits)} in stock</span>
+            </div>`;
+        }).join('') + footer;
+        if (keepScroll) container.scrollTop = prevScroll;
     }
 
     async function confirmBulkIn() {
@@ -1066,7 +1193,13 @@
         const endpoint = isOut ? '/api/admin/inventory/bulk-out' : '/api/admin/inventory/bulk-in';
         const label = isOut ? 'Bulk Inventory-Out' : 'Bulk Inventory-In';
 
-        if (!window.confirm(`Confirm ${label}\n\n${SR.bulkItems.length} SKU(s) · ${totalQty} total units\nReference: ${SR.bulkReference || 'None'}${SR.bulkPushShopify ? '\n\n＋ Shopify stock will be set to the Projected figures.' : ''}`)) return;
+        // Resolve the Shopify side first so the confirmation can name the picks
+        // that will not reach the storefront.
+        await checkBulkShopify(true);
+        const unlinked = SR.bulkItems.filter(b => SR.bulkShopify[b.sku_key] === null);
+        if (!window.confirm(`Confirm ${label}\n\n${SR.bulkItems.length} SKU(s) · ${totalQty} total units\nReference: ${SR.bulkReference || 'None'}${SR.bulkPushShopify ? `\n\n＋ Shopify stock will be set to the Projected figures.${unlinked.length ? `\n\n⚠ ${unlinked.length} pick(s) have no live Shopify listing and will change the ledger only:\n${unlinked.slice(0, 6).map(b => `${b.product_name} ${b.size}`).join('\n')}${unlinked.length > 6 ? ' …' : ''}` : ''}` : ''}`)) return;
+        const pickNames = {};
+        SR.bulkItems.forEach(b => { pickNames[b.sku_key] = `${b.product_name} ${b.size}`; });
         try {
             const result = await apiFetch(endpoint, {
                 method: 'POST',
@@ -1096,6 +1229,15 @@
                     showToast(`Shopify mirror failed: ${ss.error}`, 'error');
                 } else if (ss && ss.queued === false && ss.total === 0) {
                     showToast('Shopify: nothing matched for the push (SKUs not in catalog)', 'error');
+                }
+                // "Push started for 6 SKUs" is not the whole story when 14 picks were
+                // skipped on purpose — name them so the gap is not discovered later.
+                if (ss && Array.isArray(ss.unmatched) && ss.unmatched.length) {
+                    const names = ss.unmatched.slice(0, 4).map(k => pickNames[k] || k).join(', ');
+                    showToast(`${ss.unmatched.length} pick(s) had no Shopify listing (${names}${ss.unmatched.length > 4 ? ', …' : ''}) — ledger only`, 'error');
+                }
+                if (ss && Array.isArray(ss.duplicates) && ss.duplicates.length) {
+                    showToast(`${ss.duplicates.length} pick(s) were second rows for a listing already pushed — only the live row writes Shopify`, 'error');
                 }
             } else { showToast(result.error || `${label} failed`, 'error'); }
         } catch (e) { showToast(`${label} failed: ` + e.message, 'error'); }
@@ -1406,6 +1548,9 @@
         } else if (action === 'bulk-add') {
             const sku = el.dataset.sku;
             if (sku) addToBulk(sku);
+        } else if (action === 'bulk-more') {
+            SR.bulkPickLimit += BULK_PICK_PAGE;
+            handleBulkSearch(SR.bulkSearch);
         } else if (action === 'bulk-remove') {
             const sku = el.dataset.sku;
             if (sku) removeFromBulk(sku);
@@ -1467,7 +1612,7 @@
         const id = e.target.id;
         if (id === 'srCategoryFilter') { SR.categoryFilter = e.target.value; applyFiltersAndRender(); }
         else if (id === 'srStatusFilter') { SR.statusFilter = e.target.value; applyFiltersAndRender(); }
-        else if (id === 'srBulkShopify') { SR.bulkPushShopify = e.target.checked; localStorage.setItem('srBulkPushShopify', SR.bulkPushShopify ? '1' : '0'); }
+        else if (id === 'srBulkShopify') { SR.bulkPushShopify = e.target.checked; localStorage.setItem('srBulkPushShopify', SR.bulkPushShopify ? '1' : '0'); SR.bulkShopify = {}; checkBulkShopify(); }
     });
 
     // The results panel floats over the Selected SKUs table, so it must go away when the operator
@@ -1482,6 +1627,7 @@
         if (e.target.closest('.sr-bulk-search')) return;
         const container = document.getElementById('srBulkSearchResults');
         if (container) container.innerHTML = '';
+        SR.bulkPickOpen = false;
     });
 
     /* ── tab integration (memory smart) ── */
@@ -1519,5 +1665,8 @@
         openSyncWorkbench,
         closeSyncWorkbench,
         refresh: refreshAll,
+        // The picker's matching layer, rendered verbatim into the dropdown. Exported so it can be
+        // asserted headlessly against a real snapshot instead of being trusted by reading.
+        bulkPickMatches,
     };
 })();
