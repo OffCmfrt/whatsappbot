@@ -488,7 +488,7 @@ router.post('/tickets/:id/reopen', async (req, res) => {
         // Named-staff action stays desk-side; the customer sees the status move.
         thread.push({ kind: 'event', text: 'Reopened by ' + agentName(req), at: Date.now(), internal: true });
         const updated = await Support.updateTicket(t.id, {
-            status: 'open', thread, last_customer_at: new Date().toISOString(), updated_at: new Date().toISOString()
+            status: 'follow_up', thread, last_customer_at: new Date().toISOString(), updated_at: new Date().toISOString()
         });
         // Reopening cancels the pending deletion timer.
         await supportMedia.clearRetention(t.ticket_number);
