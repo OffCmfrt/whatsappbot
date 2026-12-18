@@ -137,7 +137,16 @@ function isRaisedByTrigger(err) {
 }
 
 function isMissingTable(err) {
-    return Boolean(err) && (err.code === '42P01' || /does not exist/i.test(err.message || ''));
+    if (!err) return false;
+    // 42P01 undefined_table, 42703 undefined_column: the migration really has not run.
+    if (err.code === '42P01' || err.code === '42703') return true;
+    // Message fallback is deliberately NARROW. Postgres raises "operator does not
+    // exist" (42883) for a SQL type bug and "type ... does not exist" for others —
+    // those are real errors, never an uncreated table, and the previous blanket
+    // /does not exist/i masked them as WMS_SCHEMA_MISSING (503). §6 live acceptance
+    // caught getPurchaseOrder being reported that way. Only names an object the
+    // migration would create.
+    return /\b(relation|table|column|view|sequence|index|schema|extension)\b.{0,80} does not exist/i.test(err.message || '');
 }
 
 /** Translate a driver error into a WMS error, preserving code/status shape. */

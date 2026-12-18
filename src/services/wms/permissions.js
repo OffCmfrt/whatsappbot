@@ -38,7 +38,11 @@ const ROLE_LABELS = Object.freeze({
 });
 
 const PERMISSIONS = Object.freeze({
-    'catalog.view': 'See products, SKUs, combos and stock',
+    // §14: catalog.view is NOT a granted capability — it is DERIVED visibility
+    // shorthand for "holds any of catalog.edit / reports.view / labels.print".
+    // It stays in the vocabulary so the route gate and the Users screen can name
+    // it, but no role array lists it; permissionsFor() appends it (see below).
+    'catalog.view': 'See products, SKUs, combos and stock (derived from catalog.edit/reports.view/labels.print)',
     'catalog.edit': 'Products, SKUs, combos, freebies, inserts',
     'labels.print': 'Print labels',
     'labels.reprint': 'Reprint with a recorded reason',
@@ -63,47 +67,60 @@ const PERMISSIONS = Object.freeze({
     'users.manage': 'Users and roles',
     'audit.view': 'Audit log',
     'config.edit': 'Settings and integrations',
-    'ledger.move': 'Record a ledger movement directly (admin/supervisor only)'
+    // §17 admin-only, internal escape hatch: the generic POST /ledger/move tool.
+    // Ordinary stock changes go through their business routes (inward.receive,
+    // qc.decide, stock.transfer, adjustment.approve, count.approve) which carry
+    // their own permission; this verb is NOT spread to the manager roles.
+    'ledger.move': 'Record a ledger movement directly via the generic endpoint (admin only)'
 });
 
-// Y = granted. The reference grid is 7 roles wide; the same columns here.
+// §14 derived-visibility rule: a role "sees the catalogue" if it holds any of
+// these. catalog.view is never granted directly — permissionsFor() computes it.
+const CATALOG_VIEW_FROM = Object.freeze(['catalog.edit', 'reports.view', 'labels.print']);
+
+// Y = granted. The reference grid (§17) is 7 roles wide; these arrays are
+// verbatim to it. catalog.view is NOT listed anywhere — it is derived (§14).
+// ledger.move stays admin-only (internal generic endpoint, §17 note).
 const ROLE_PERMS = Object.freeze({
     admin: [
-        'catalog.view', 'catalog.edit', 'labels.print', 'labels.reprint', 'barcode.replace',
+        'catalog.edit', 'labels.print', 'labels.reprint', 'barcode.replace',
         'inward.receive', 'inward.approve_excess', 'qc.decide', 'stock.transfer', 'locations.edit',
         'orders.create_manual', 'orders.label', 'pack.orders', 'pack.supervise',
         'adjustment.request', 'adjustment.approve', 'count.run', 'count.approve',
         'video.view', 'forecast.edit', 'po.edit', 'reports.view',
         'users.manage', 'audit.view', 'config.edit', 'ledger.move'
     ],
+    // §17: all 24 except users.manage and config.edit (ledger.move is admin-only).
     warehouse_manager: [
-        'catalog.view', 'catalog.edit', 'labels.print', 'labels.reprint', 'barcode.replace',
+        'catalog.edit', 'labels.print', 'labels.reprint', 'barcode.replace',
         'inward.receive', 'inward.approve_excess', 'qc.decide', 'stock.transfer', 'locations.edit',
         'orders.create_manual', 'orders.label', 'pack.orders', 'pack.supervise',
         'adjustment.request', 'adjustment.approve', 'count.run', 'count.approve',
-        'video.view', 'forecast.edit', 'po.edit', 'reports.view', 'ledger.move'
+        'video.view', 'forecast.edit', 'po.edit', 'reports.view', 'audit.view'
     ],
+    // §17 explicit 15 (no barcode.replace, no video.view, no ledger.move).
     inventory_manager: [
-        'catalog.view', 'catalog.edit', 'labels.print', 'labels.reprint', 'barcode.replace',
+        'catalog.edit', 'labels.print', 'labels.reprint',
         'inward.receive', 'inward.approve_excess', 'qc.decide', 'stock.transfer', 'locations.edit',
-        'orders.create_manual', 'orders.label',
-        'adjustment.request', 'count.run',
-        'video.view', 'forecast.edit', 'po.edit', 'reports.view', 'ledger.move'
+        'orders.create_manual', 'orders.label', 'adjustment.request', 'count.run',
+        'forecast.edit', 'po.edit', 'reports.view'
     ],
+    // §17 6 (no inward.receive, qc.decide, stock.transfer, orders.label, video.view).
     packing_head: [
-        'catalog.view', 'labels.print', 'inward.receive', 'qc.decide', 'stock.transfer',
-        'orders.label', 'pack.orders', 'pack.supervise',
-        'adjustment.request', 'count.run', 'video.view', 'reports.view'
-    ],
-    receiver: [
-        'catalog.view', 'labels.print', 'inward.receive', 'stock.transfer',
+        'labels.print', 'pack.orders', 'pack.supervise',
         'adjustment.request', 'count.run', 'reports.view'
     ],
-    packer: [
-        'catalog.view', 'pack.orders', 'adjustment.request', 'count.run', 'reports.view'
+    // §17 5 (gains qc.decide; not adjustment.request / reports.view).
+    receiver: [
+        'labels.print', 'inward.receive', 'qc.decide', 'stock.transfer', 'count.run'
     ],
+    // §17 1 — pack.orders only, so Packer holds no derived catalog.view either.
+    packer: [
+        'pack.orders'
+    ],
+    // §17 1 — reports.view (catalog.view derives from it).
     viewer: [
-        'catalog.view', 'reports.view'
+        'reports.view'
     ]
 });
 
@@ -121,7 +138,14 @@ function normalizeRole(role) {
 }
 
 function permissionsFor(role) {
-    return [...(ROLE_PERMS[normalizeRole(role)] || [])];
+    const base = [...(ROLE_PERMS[normalizeRole(role)] || [])];
+    // §14: catalog.view is derived visibility, never a direct grant. Any role that
+    // holds one of the deriving capabilities also "sees the catalogue".
+    if (!base.includes('catalog.view')
+        && CATALOG_VIEW_FROM.some((permission) => base.includes(permission))) {
+        base.push('catalog.view');
+    }
+    return base;
 }
 
 function roleHasPermission(role, permission) {
@@ -182,7 +206,9 @@ function permissionMatrix() {
     return Object.entries(PERMISSIONS).map(([permission, description]) => ({
         permission,
         description,
-        granted: ROLES.filter((role) => ROLE_PERMS[role].includes(permission))
+        // Use roleHasPermission so the derived catalog.view row reflects its real
+        // holders rather than an empty direct-grant list.
+        granted: ROLES.filter((role) => roleHasPermission(role, permission))
     }));
 }
 

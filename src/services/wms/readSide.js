@@ -7,11 +7,11 @@
  * exactly as plan §14.1 demands ("every tile derived from stock() or a live query
  * — no stored aggregates"). Nothing here writes anything.
  *
- * §H is honoured to the letter: a tile whose data source is a Phase 5/6 feature
- * that has no table yet (cost valuation, purchase-order pipeline, packing
- * sessions, exception queue, order Short status, wrong-scan outcomes) is returned
- * as `{ unavailable: true, note }` — never a fabricated zero. A tile that the
- * ledger genuinely can answer is always a real number.
+ * §H is honoured to the letter: a tile whose data source genuinely does not
+ * exist yet (an order "Short" status has no producer, and cost valuation stays
+ * unavailable until a SKU carries a planning cost) is returned as
+ * `{ unavailable: true, note }` — never a fabricated zero. Every tile the ledger
+ * and the Phase 5/6 subsystems can answer is always a real number.
  *
  * One grouped catalogue pass supplies the position tiles and the Low/out panel,
  * so the whole snapshot is a handful of indexed queries — this is what the
@@ -20,6 +20,9 @@
 
 const { STOCK_BUCKETS } = require('./constants');
 const planningDb = require('./planning-db');
+const settings = require('./settings');
+const shortOrdersDb = require('./shortOrders-db');
+const wmsDb = require('./wmsDb');
 
 function num(v) {
     const n = Number(v);
@@ -32,6 +35,29 @@ function tile(value, opts = {}) {
 
 function unavailable(note) {
     return { value: null, unavailable: true, note };
+}
+
+/**
+ * The §9.7 short-order tile. Until the queue is switched on there is genuinely no
+ * producer for a "Short" status, so it stays honestly unavailable (never a faked
+ * zero). Once wms_short_orders_enabled is on, it counts the pending queue.
+ */
+async function shortOrdersTile(dbPool) {
+    try {
+        if (!(await settings.isShortOrdersEnabled(dbPool))) {
+            return unavailable('The short-order queue (\u00a79.7) is not enabled, so no order is projected "Short".');
+        }
+        const [n, rows] = await Promise.all([
+            shortOrdersDb.countShort(dbPool),
+            shortOrdersDb.pendingShortRows(dbPool, { limit: 15 })
+        ]);
+        return Object.assign(tile(n, { warn: n > 0 }), { rows });
+    } catch (err) {
+        if (wmsDb.isMissingTable(err)) {
+            return unavailable('The short-order projection is not installed yet.');
+        }
+        throw err;
+    }
 }
 
 /**
@@ -86,8 +112,41 @@ async function countOr(dbPool, sql, params, note) {
     } catch (err) {
         // A satellite table that has not been created is an unavailable source,
         // never a zero: report it honestly (§H).
-        if (err && (err.code === '42P01' || /does not exist/i.test(err.message || ''))) {
+        if (wmsDb.isMissingTable(err)) {
             return unavailable(note);
+        }
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
+/**
+ * Inventory value at cost (§14.1). Σ (sellable units × per-unit planning cost).
+ * The cost lives on wms_sku_planning (§11); the sellable bucket comes straight
+ * from wms_stock_balances so it can never drift from the ledger. When no stocked
+ * SKU carries a cost the tile is honestly unavailable — a ₹0 here would read as
+ * "the stock is worthless", which is a fabrication of a different kind (§H).
+ */
+async function inventoryValueAtCost(dbPool) {
+    const client = await dbPool.connect();
+    try {
+        const res = await client.query(
+            `SELECT COALESCE(SUM(bs.sellable * p.cost), 0) AS value, COUNT(p.cost) AS priced
+               FROM wms_sku_planning p
+               JOIN (
+                   SELECT sku_key, COALESCE(SUM(qty) FILTER (WHERE bucket = 'Sellable'), 0)::int AS sellable
+                     FROM wms_stock_balances GROUP BY sku_key
+               ) bs ON bs.sku_key = p.sku_key
+              WHERE p.cost IS NOT NULL AND bs.sellable > 0`);
+        const row = (res.rows && res.rows[0]) || {};
+        if (!num(row.priced)) {
+            return unavailable('No per-unit cost is recorded in SKU planning, so inventory value cannot be stated yet.');
+        }
+        return tile(Math.round(num(row.value)), { note: 'Σ sellable units × SKU planning cost' });
+    } catch (err) {
+        if (wmsDb.isMissingTable(err)) {
+            return unavailable('No per-unit cost source is available yet.');
         }
         throw err;
     } finally {
@@ -134,6 +193,18 @@ async function dashboardSnapshot(dbPool, deps = {}) {
             sellable: s.buckets[STOCK_BUCKETS.SELLABLE], reserved: s.reserved
         }));
 
+    // The Phase 5/6 subsystems are built now, so these tiles read live sources
+    // instead of the Phase 4 placeholders. A satellite table that is genuinely
+    // absent still degrades to unavailable via countOr / inventoryValueAtCost —
+    // never a fabricated zero (§H).
+    const inventoryValue = await inventoryValueAtCost(dbPool);
+    const pendingInward = await countOr(dbPool,
+        `SELECT COALESCE(SUM(GREATEST(l.ordered - l.received - l.damaged, 0)), 0)::int AS n
+           FROM wms_purchase_order_lines l
+           JOIN wms_purchase_orders p ON p.id = l.po_id
+          WHERE p.state IN ('Placed','Confirmed','InProduction','Dispatched','PartiallyReceived')`,
+        [], 'No open purchase orders are tracked yet.');
+
     const position = {
         uniqueSkus: tile(skus.length),
         physicalUnits: tile(physicalUnits),
@@ -143,10 +214,10 @@ async function dashboardSnapshot(dbPool, deps = {}) {
         inPacking: tile(packing),
         qcHold: tile(qcHold),
         damaged: tile(damaged, { bad: damaged !== 0 }),
-        inventoryValueAtCost: unavailable('No per-unit cost is stored in the catalogue — value reporting is not yet supported.'),
+        inventoryValueAtCost: inventoryValue,
         stockedOut: tile(stockedOut, { bad: stockedOut > 0 }),
         lowStock: tile(lowStock, { warn: lowStock > 0 }),
-        pendingInward: unavailable('Purchase orders are a Phase 5 screen; there is no open-PO source yet.')
+        pendingInward
     };
 
     // Flow tiles — real where the ledger records the event, else unavailable.
@@ -159,16 +230,25 @@ async function dashboardSnapshot(dbPool, deps = {}) {
         `SELECT COUNT(*)::int AS n FROM wms_adjustments WHERE created_at::date = CURRENT_DATE`, [], 'No adjustment queue yet.');
     const awaitingPacking = await countOr(dbPool,
         `SELECT COUNT(DISTINCT order_id)::int AS n FROM wms_reservations WHERE state = 'Active'`, [], 'No reservation source yet.');
+    const packingNow = await countOr(dbPool,
+        `SELECT COUNT(*)::int AS n FROM wms_pack_sessions WHERE status IN ('Open','Exception','Idle')`, [], 'No packing sessions recorded yet.');
+    const wrongScansToday = await countOr(dbPool,
+        `SELECT COUNT(*)::int AS n FROM wms_pack_scans WHERE result <> 'Correct' AND at::date = CURRENT_DATE`, [], 'No packing scans recorded yet.');
+    const openExceptions = await countOr(dbPool,
+        `SELECT COUNT(*)::int AS n FROM wms_exceptions WHERE status = 'Open'`, [], 'No exceptions recorded yet.');
 
     const flow = {
         ordersAwaitingPacking: awaitingPacking,
-        packingNow: unavailable('Live packing sessions are tracked by the Phase 5 packing station.'),
+        packingNow,
         packedToday,
-        wrongScansToday: unavailable('Scan outcomes are recorded by the Phase 5 packing station.'),
+        wrongScansToday,
         adjustmentsToday,
         adjustmentsAwaitingApproval: awaitingApproval,
-        openExceptions: unavailable('The exception queue is a Phase 5 feature; there is no exceptions table yet.'),
-        shortOrders: unavailable('Order Short status is derived by the Phase 5 reservations workflow.')
+        openExceptions,
+        // §9.7: a shortage is now a persisted WMS-owned projection once the queue
+        // flag is on; until then shortOrdersTile reports it honestly unavailable
+        // rather than mapping an unrelated number onto it (§H).
+        shortOrders: await shortOrdersTile(dbPool)
     };
 
     // Ledger check panel — reconcile() is the whole point of the dashboard footer.
@@ -183,7 +263,7 @@ async function dashboardSnapshot(dbPool, deps = {}) {
             lastMovementAt: rec.checked ? rec.checked.lastMovementAt : null
         };
     } catch (err) {
-        if (err && (err.code === '42P01' || /does not exist/i.test(err.message || ''))) {
+        if (wmsDb.isMissingTable(err)) {
             ledgerCheck = { available: false, note: 'The ledger is not installed, so reconciliation is unavailable.' };
         } else {
             throw err;
@@ -194,7 +274,7 @@ async function dashboardSnapshot(dbPool, deps = {}) {
         generatedAt: new Date().toISOString(),
         position,
         flow,
-        panels: { lowAndOut, shortOrders: unavailable('Order Short status is a Phase 5 workflow.'), ledgerCheck }
+        panels: { lowAndOut, shortOrders: await shortOrdersTile(dbPool), ledgerCheck }
     };
 }
 

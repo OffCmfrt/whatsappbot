@@ -395,7 +395,18 @@ async function poLines(client, poId) {
 async function getPurchaseOrder(dbPool, id) {
     const client = await dbPool.connect();
     try {
-        const res = await client.query('SELECT * FROM wms_purchase_orders WHERE id = $1 OR no = $1', [typeof id === 'string' && /^PO-/.test(id) ? id : Number(id)]);
+        // The previous `WHERE id = $1 OR no = $1` bound ONE parameter to an
+        // integer column and a varchar column at once, which Postgres rejects
+        // with 42883 "operator does not exist: character varying = integer" on
+        // every lookup. Split it into two typed comparisons so either an id or a
+        // PO number resolves without a type clash (§6 live acceptance finding).
+        const n = Number(id);
+        const asId = Number.isInteger(n) ? n : null;
+        const asNo = (typeof id === 'string' && /^PO-/.test(id)) ? id : null;
+        const res = await client.query(
+            'SELECT * FROM wms_purchase_orders WHERE ($1::int IS NOT NULL AND id = $1) OR ($2::text IS NOT NULL AND no = $2)',
+            [asId, asNo]
+        );
         const po = res.rows && res.rows[0];
         if (!po) return null;
         const lines = await poLines(client, po.id);

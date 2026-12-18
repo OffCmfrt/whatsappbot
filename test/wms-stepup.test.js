@@ -27,6 +27,7 @@ const MINUTE = 60 * 1000;
 const SELECT_FOR_UPDATE = /FROM wms_stepup_throttle WHERE username = \$1 FOR UPDATE/;
 const SELECT_PLAIN = /FROM wms_stepup_throttle WHERE username = \$1/;
 const INSERT_ROW = /INSERT INTO wms_stepup_throttle/;
+const UPDATE_ROW = /UPDATE wms_stepup_throttle SET/;
 const DELETE_ROW = /DELETE FROM wms_stepup_throttle/;
 
 /**
@@ -40,18 +41,34 @@ function throttlePool(initial = {}) {
     const pool = createFakePool([
         { match: SELECT_FOR_UPDATE, reply: (sql, params) => ({ rows: table.has(params[0]) ? [Object.assign({}, table.get(params[0]))] : [] }) },
         {
+            // §7 finding 7: recordFailure now writes the increment through an UPDATE
+            // taken under the FOR UPDATE lock, so the fake must apply it.
+            match: UPDATE_ROW, reply: (sql, params) => {
+                const [username, attempts, windowStartedAt, lastFailedAt, lockedUntil] = params;
+                table.set(username, {
+                    attempts, window_started_at: windowStartedAt,
+                    last_failed_at: lastFailedAt, locked_until: lockedUntil
+                });
+                return { rows: [], rowCount: 1 };
+            }
+        },
+        {
             match: DELETE_ROW, reply: (sql, params) => {
                 const had = table.delete(params[0]);
                 return { rows: [], rowCount: had ? 1 : 0 };
             }
         },
         {
+            // ON CONFLICT (username) DO NOTHING — seed the row only when absent so a
+            // repeat failure keeps the live counter instead of resetting it.
             match: INSERT_ROW, reply: (sql, params) => {
                 const [username, attempts, windowStartedAt, lastFailedAt, lockedUntil] = params;
-                table.set(username, {
-                    attempts, window_started_at: windowStartedAt,
-                    last_failed_at: lastFailedAt, locked_until: lockedUntil
-                });
+                if (!table.has(username)) {
+                    table.set(username, {
+                        attempts, window_started_at: windowStartedAt,
+                        last_failed_at: lastFailedAt, locked_until: lockedUntil
+                    });
+                }
                 return { rows: [], rowCount: 1 };
             }
         },
@@ -238,9 +255,11 @@ test('the throttle stores counters only — never a PIN, a hash or an email (§1
         'the row shape is counters, not contact details');
     assert.equal(pool.table.get('p6sup').attempts, 2, 'two failures counted, nothing else remembered');
     // The columns the migration creates are exactly this set — no credential column exists to hide one in.
-    const insert = pool.containing(INSERT_ROW);
-    assert.equal(insert[0].params.length, 5, 'username, attempts, window, last failure, lockout — five values, no secret');
-    assert.equal(insert[0].params.every((p) => p === null || ['string', 'number'].includes(typeof p) || p instanceof Date), true,
+    // The counter write now lands through the locked UPDATE (the seed INSERT only
+    // creates the row with ON CONFLICT DO NOTHING). Assert on the authoritative write.
+    const update = pool.containing(UPDATE_ROW);
+    assert.equal(update[0].params.length, 5, 'username, attempts, window, last failure, lockout — five values, no secret');
+    assert.equal(update[0].params.every((p) => p === null || ['string', 'number'].includes(typeof p) || p instanceof Date), true,
         'every value written is a name, a count or a timestamp');
 });
 

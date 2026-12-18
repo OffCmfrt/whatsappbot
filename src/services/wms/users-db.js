@@ -56,8 +56,13 @@ async function listOperators(dbPool) {
     } finally { client.release(); }
 }
 
-async function loadOperatorList(client) {
-    const res = await client.query('SELECT id, username, wms_role, wms_status FROM hub_operators');
+async function loadOperatorList(client, { forUpdate = false } = {}) {
+    // §7 audit finding 6: role/status changes must be serialised or two concurrent
+    // transactions can each read "two admins remain" and both demote/disable, leaving
+    // zero. A FOR UPDATE over the operator rows takes row locks on every admin, so
+    // the assertLastAdminRemains check runs against a snapshot no other writer can
+    // change until this transaction commits.
+    const res = await client.query(`SELECT id, username, wms_role, wms_status FROM hub_operators${forUpdate ? ' FOR UPDATE' : ''}`);
     return res.rows || [];
 }
 
@@ -73,7 +78,7 @@ async function setRole(dbPool, { operatorId = null, username = null, role, actor
     }
     if (!operatorId && !username) throw createWmsError('WMS_OPERATOR_REQUIRED', 'An operator is required.', 422);
     return withTransaction(dbPool, async (client) => {
-        const ops = await loadOperatorList(client);
+        const ops = await loadOperatorList(client, { forUpdate: true });
         const target = ops.find((o) => (operatorId ? Number(o.id) === Number(operatorId) : String(o.username) === String(username)));
         if (!target) throw createWmsError('WMS_OPERATOR_NOT_FOUND', 'No such operator.', 404);
         perms.assertLastAdminRemains({ operators: ops, targetUsername: target.username, nextRole: next });
@@ -96,7 +101,7 @@ async function setStatus(dbPool, { operatorId = null, username = null, status, a
     const next = String(status).trim().toLowerCase() === 'active' ? 'Active' : 'Inactive';
     if (!operatorId && !username) throw createWmsError('WMS_OPERATOR_REQUIRED', 'An operator is required.', 422);
     return withTransaction(dbPool, async (client) => {
-        const ops = await loadOperatorList(client);
+        const ops = await loadOperatorList(client, { forUpdate: true });
         const target = ops.find((o) => (operatorId ? Number(o.id) === Number(operatorId) : String(o.username) === String(username)));
         if (!target) throw createWmsError('WMS_OPERATOR_NOT_FOUND', 'No such operator.', 404);
         if (next === 'Inactive') {

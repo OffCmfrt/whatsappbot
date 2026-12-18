@@ -37,10 +37,14 @@ const DEFAULTS = Object.freeze({
     // has no email column, so it is captured in the WMS-owned
     // hub_operators.wms_contact_email. Off by default: approvals keep working on
     // PIN alone until every supervisor has saved one, then it is switched on.
-    supervisor_email_required: false
+    supervisor_email_required: false,
+    // §9.7 short-order queue. Off by default and fail-closed: with it off,
+    // reserveOrder still returns its 409 shortage and NOTHING is written to the
+    // WMS-owned projection or replayed. Turn on only once the order feed is live.
+    wms_short_orders_enabled: false
 });
 
-const BOOLEAN_KEYS = new Set(['wms_ledger_enabled', 'wms_mirror_enabled', 'require_video', 'count_mode', 'supervisor_email_required']);
+const BOOLEAN_KEYS = new Set(['wms_ledger_enabled', 'wms_mirror_enabled', 'require_video', 'count_mode', 'supervisor_email_required', 'wms_short_orders_enabled']);
 
 let cache = { at: 0, values: null };
 
@@ -131,6 +135,15 @@ async function isMirrorEnabled(dbPool) {
     return s.wms_mirror_enabled === true && s.wms_ledger_enabled === true;
 }
 
+/**
+ * §9.7 short-order queue. Fail-closed like every other flag: if wms_settings is
+ * unreachable the default (false) wins and nothing is projected or replayed.
+ */
+async function isShortOrdersEnabled(dbPool) {
+    const s = await loadSettings(dbPool);
+    return s.wms_short_orders_enabled === true;
+}
+
 async function setSetting(dbPool, { key, value, kind, label, hint, actor = 'system', ip = null }) {
     if (typeof key !== 'string' || !key.trim() || key.length > 48) {
         throw createWmsError('WMS_INVALID_SETTING', 'Setting key must be 1-48 characters.', 422);
@@ -189,6 +202,7 @@ module.exports = {
     loadSettings,
     isLedgerEnabled,
     isMirrorEnabled,
+    isShortOrdersEnabled,
     setSetting,
     invalidateSettingsCache,
     cacheState,

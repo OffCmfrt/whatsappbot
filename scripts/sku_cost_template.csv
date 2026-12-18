@@ -1,0 +1,21 @@
+# OFFCOMFRT WMS — approved unit cost import template
+#
+# Target field: wms_sku_planning.cost  (the single canonical cost source).
+#   - sku_key             : the manual_inventory SKU key (e.g. HEN001-BLK-M). It MUST already exist.
+#   - approved_unit_cost  : the approved product cost, >= 0, plain number.
+#                           DO NOT put the selling price / MRP / Zoho invoice price here.
+#
+# Rules enforced by scripts/import-sku-costs.js:
+#   * Lines beginning with # and blank lines are ignored.
+#   * A row is skipped (reported) if the sku_key is unknown or the cost is not a finite number >= 0.
+#   * Nothing is written until you pass --apply; the default run is a DRY-RUN mapping report.
+#   * The script refuses a non-loopback database unless you pass --confirm-non-prod=true.
+#
+# Usage:
+#   node scripts/import-sku-costs.js scripts/sku_cost_template.csv                 # dry-run report
+#   node scripts/import-sku-costs.js my_costs.csv --apply                          # apply (loopback only)
+#   node scripts/import-sku-costs.js my_costs.csv --apply --confirm-non-prod=true  # explicit non-loopback opt-in
+#
+# Example row (delete the leading # to enable):
+# HEN001-BLK-M,120.00
+sku_key,approved_unit_cost

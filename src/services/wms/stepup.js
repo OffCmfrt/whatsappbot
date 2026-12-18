@@ -102,20 +102,26 @@ async function recordFailure(dbPool, username, { now = new Date(), actor = null 
     const windowMs = WINDOW_MINUTES * 60 * 1000;
     try {
         return await withTransaction(dbPool, async (client) => {
+            // §7 audit finding 7: create-then-lock. A `SELECT ... FOR UPDATE` over a
+            // row that does not exist yet locks nothing, so N parallel first failures
+            // each saw no row, each computed attempts = 1, and the ON CONFLICT write
+            // OVERWROTE (not incremented) the count — an attacker firing attempts in
+            // parallel could stay under MAX_ATTEMPTS forever and never lock out. Insert
+            // a zero row first (ON CONFLICT DO NOTHING), then lock the now-present row
+            // so every concurrent failure serialises and genuinely increments.
+            await client.query(
+                `INSERT INTO wms_stepup_throttle (username, attempts, window_started_at, last_failed_at, locked_until)
+                 VALUES ($1, 0, $2, $2, NULL) ON CONFLICT (username) DO NOTHING`, [u, now]);
             const row = (await client.query(
                 'SELECT attempts, window_started_at FROM wms_stepup_throttle WHERE username = $1 FOR UPDATE', [u])).rows[0];
-            const expired = !row || !row.window_started_at
+            const expired = !row.window_started_at
                 || (now.getTime() - new Date(row.window_started_at).getTime()) > windowMs;
             const attempts = expired ? 1 : Number(row.attempts || 0) + 1;
             const lockedUntil = attempts >= MAX_ATTEMPTS ? new Date(now.getTime() + LOCKOUT_MINUTES * 60 * 1000) : null;
             await client.query(
-                `INSERT INTO wms_stepup_throttle (username, attempts, window_started_at, last_failed_at, locked_until)
-                 VALUES ($1,$2,$3,$4,$5)
-                 ON CONFLICT (username) DO UPDATE SET
-                    attempts = EXCLUDED.attempts,
-                    window_started_at = EXCLUDED.window_started_at,
-                    last_failed_at = EXCLUDED.last_failed_at,
-                    locked_until = EXCLUDED.locked_until`,
+                `UPDATE wms_stepup_throttle
+                    SET attempts = $2, window_started_at = $3, last_failed_at = $4, locked_until = $5
+                  WHERE username = $1`,
                 [u, attempts, expired ? now : row.window_started_at, now, lockedUntil]
             );
             return {

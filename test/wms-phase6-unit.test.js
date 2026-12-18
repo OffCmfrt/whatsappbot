@@ -206,18 +206,60 @@ test('runOnce delegates to purgeExpired as the scheduler, capped at one batch', 
     const original = videosDb.purgeExpired;
     const calls = [];
     videosDb.purgeExpired = async (pool, opts) => { calls.push({ pool, opts }); return { scanned: 0, purged: 0, skipped: 0, failed: 0, objects: 0, orders: [] }; };
+    // A pool that answers. Passing an object with no query() used to leave a
+    // "Could not record WMS job run: dbPool.query is not a function" line in the
+    // suite output. That warning was jobs.recordRun failing soft exactly as
+    // documented (a run ledger is a report, never a gate) — the defect was here, in
+    // a test that handed over a non-pool and then asserted nothing about the
+    // bookkeeping the cron had started doing on every tick.
+    const sqlLog = [];
+    const fakePool = { __fake: true, query: async (sql, params) => { sqlLog.push({ sql, params }); return { rows: [] }; } };
     try {
-        const fakePool = { __fake: true };
         await cron.runOnce({ pool: fakePool, now: new Date('2026-12-05T10:00:00.000Z') });
         assert.equal(calls.length, 1);
         assert.equal(calls[0].pool, fakePool, 'the job runs on the WMS pool, never a second one');
         assert.equal(calls[0].opts.actor, 'scheduler', 'the audit actor names the job, not a person');
         assert.equal(calls[0].opts.limit, cron.BATCH);
         assert.ok(calls[0].opts.now instanceof Date);
+
+        const booked = sqlLog.filter((q) => /wms_job_runs/.test(q.sql));
+        assert.equal(booked.length, 1, 'the purge reports its own tick into the shared §22 run ledger');
+        assert.equal(booked[0].params[0], 'video_purge', 'under the §22 job name');
+        assert.equal(booked[0].params[3], 'ok', 'a clean batch books ok, not a silent skip');
+        assert.match(booked[0].params[4], /Purged 0 video\(s\)/, 'with one sentence an operator can read');
+        assert.match(booked[0].params[4], /scanned 0\./, 'the sentence names the batch it looked at');
+        const counters = JSON.parse(booked[0].params[5]);
+        assert.deepEqual(Object.keys(counters).sort(), ['failed', 'objects', 'purged', 'skipped'], 'the counters /health reads back are the four the purge can report');
+        assert.equal(counters.purged, 0);
+    } finally { videosDb.purgeExpired = original; }
+});
+
+test('record:false books no run-ledger row, so a tick counted by jobs.js is not counted twice', async () => {
+    const videosDb = require('../src/services/wms/videos-db');
+    const cron = require('../src/services/wms/videoRetentionCron');
+    const original = videosDb.purgeExpired;
+    const sqlLog = [];
+    const fakePool = { query: async (sql, params) => { sqlLog.push({ sql, params }); return { rows: [] }; } };
+    videosDb.purgeExpired = async () => ({ scanned: 1, purged: 1, skipped: 0, failed: 0, objects: 2, orders: ['O1'] });
+    try {
+        await cron.runOnce({ pool: fakePool, record: false, now: new Date('2026-12-05T11:00:00.000Z') });
+        assert.equal(sqlLog.filter((q) => /wms_job_runs/.test(q.sql)).length, 0, 'the caller owns the ledger row');
     } finally { videosDb.purgeExpired = original; }
 });
 
 test('no route can purge footage (§10.3), only the schedule can', () => {
     const routes = wmsRoutes.describeRoutes(wmsRoutes).join('\n');
     assert.ok(!/purge|delete/i.test(routes), 'the WMS router exposes no delete/purge endpoint');
+});
+
+// §7 audit finding 4 (storage layer): empty / incomplete / non-contiguous
+// manifests are refused here too, so a zero-part video can never be sealed as
+// 'Completed' even if a caller bypassed the DB check. Pure function — runs with
+// no database, so this always executes.
+test('storage.completeUpload refuses empty and non-contiguous manifests (422)', () => {
+    const empty = (() => { try { storage.completeUpload({ backend: 'mock', parts: [] }); return null; } catch (e) { return e; } })();
+    assert.ok(empty && empty.code === 'WMS_VIDEO_EMPTY_MANIFEST', 'an empty manifest must be rejected');
+    assert.equal(empty.status, 422, 'storage-layer rejection is a 422');
+    const gaps = (() => { try { storage.completeUpload({ backend: 'mock', parts: [{ partNo: 1, etag: 'a', sha256: 'x'.repeat(64) }, { partNo: 3, etag: 'b', sha256: 'y'.repeat(64) }] }); return null; } catch (e) { return e; } })();
+    assert.ok(gaps && /^WMS_/.test(String(gaps.code)), 'a non-contiguous manifest (1,3) must be rejected');
 });

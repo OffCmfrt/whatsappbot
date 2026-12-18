@@ -55,6 +55,7 @@ const planningDb = require('../src/services/wms/planning-db');
 const auditDb = require('../src/services/wms/audit-db');
 const locationsDb = require('../src/services/wms/locations-db');
 const reconcile = require('../src/services/wms/reconcile');
+const { generateBarcode } = require('../src/services/wms/barcodes');
 
 let Pool; try { Pool = require('pg').Pool; } catch (_) { Pool = null; }
 const pool = (TEST_URL && Pool) ? new Pool({
@@ -94,7 +95,13 @@ async function newSku(quantity = 0) {
 }
 
 async function mintBarcode(skuKey) {
-    const value = 'OFC' + String(1000000000 + (PID * 100 + skuCounter)).slice(-10);
+    // §7 gap-1: mint a CANONICAL label (OFC + 9-digit sequence + a real Luhn check
+    // digit = 13 chars) rather than hand-concatenating "OFC"+raw digits. A hand-built
+    // code was format-long enough to sit in wms_barcodes yet failed the Luhn check,
+    // so the strict resolvers (Labels/Counts/Packing) refused it while the lenient
+    // receiving path accepted it — the exact inconsistency the audit flagged.
+    const seq = ((PID * 131 + skuCounter) % 999999998) + 1;
+    const value = generateBarcode(seq);
     const existing = await exec('SELECT value FROM wms_barcodes WHERE sku_key = $1 AND status = $2', [skuKey, 'Active']);
     if (existing.rows.length) return existing.rows[0].value;
     // Resolve sku_id separately so $2 is never deduced against two column types.

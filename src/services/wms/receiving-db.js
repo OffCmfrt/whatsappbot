@@ -24,6 +24,7 @@ const { createWmsError } = require('./ledger');
 const { withTransaction, isUniqueViolation, toWmsError } = require('./wmsDb');
 const identity = require('./identity');
 const ledgerDb = require('./ledger-db');
+const { validateBarcode } = require('./barcodes');
 const { MOVEMENT_TYPES, STOCK_BUCKETS } = require('./constants');
 
 const INWARD_TYPES = Object.freeze(['Purchase', 'Manufacturer', 'CustomerReturn', 'RTO', 'ExchangeReturn', 'Other']);
@@ -80,6 +81,13 @@ async function lockSession(client, id) {
 async function resolveScan(client, rawValue) {
     const value = typeof rawValue === 'string' ? rawValue.trim().toUpperCase() : '';
     if (!value) return { kind: 'unknown', value: null };
+    // §7 gap-1 consistency: apply the SAME canonical-format contract the packing,
+    // labels and count resolvers use (barcodes-db.resolveBarcode validates before
+    // it queries). Without this a malformed code that was hand-seeded into
+    // wms_barcodes would book inward at Receiving yet read UnknownBarcode at the
+    // packing bench — the one divergence between the resolvers. A value that is
+    // not a valid OFC code is treated as unknown here (logged, not accepted).
+    if (!validateBarcode(value)) return { kind: 'unknown', value };
     const res = await client.query('SELECT value, sku_key, status FROM wms_barcodes WHERE value = $1 LIMIT 1', [value]);
     const row = res.rows && res.rows[0];
     if (!row) return { kind: 'unknown', value };
@@ -258,9 +266,21 @@ async function approveExcess(dbPool, { sessionId, actor = 'system' } = {}) {
 
 function setState(dbPool, id, state, actor) {
     if (!RCV_STATES.includes(state)) return Promise.reject(createWmsError('WMS_INVALID_STATE', 'Unknown session state.', 422));
+    // §7 audit finding 1: the generic state endpoint must never stamp a session
+    // 'Confirmed'. Confirmation is the ONLY thing that books stock, and it lives in
+    // confirm() (one ledger movement per line inside one transaction). Letting
+    // setState write 'Confirmed' would mark a session done while the ledger never
+    // moved — stock silently never arrives. Direct every confirmation through the
+    // dedicated endpoint; the generic path may only pause / cancel (or reopen a
+    // still-Open session).
+    if (state === 'Confirmed') {
+        return Promise.reject(createWmsError('WMS_CONFIRM_VIA_BOOKING_ONLY',
+            'A receiving session is only marked Confirmed by the confirm step, which books the stock into the ledger.', 409));
+    }
     return withTransaction(dbPool, async (client) => {
         const session = await lockSession(client, Number(id));
         if (state === 'Cancelled' && session.state === 'Confirmed') throw createWmsError('WMS_ALREADY_CONFIRMED', 'A confirmed session cannot be cancelled.', 409);
+        if (state === 'Open' && session.state === 'Confirmed') throw createWmsError('WMS_ALREADY_CONFIRMED', 'A confirmed session has already booked its stock and cannot be reopened here.', 409);
         const upd = await client.query('UPDATE wms_receiving_sessions SET state = $2 WHERE id = $1 RETURNING *', [session.id, state]);
         await writeAudit(client, { actor, action: `wms.receiving.${state.toLowerCase()}`, entityKey: session.no });
         return toSession(upd.rows[0]);
@@ -280,6 +300,25 @@ async function confirm(dbPool, { sessionId, actor = 'system', actorRole = null, 
         const session = await lockSession(client, numSession);
         if (session.state !== 'Open') throw createWmsError('WMS_RECEIVING_NOT_OPEN', 'Only an Open session can be confirmed.', 409);
         if (session.location_id == null) throw createWmsError('WMS_LOCATION_REQUIRED', 'Choose where the stock is going before confirming.', 422);
+
+        // §7 audit finding 2: lock and validate the PO INSIDE this transaction,
+        // before a single movement is booked. The session row lock does not cover
+        // the PO, so a concurrent close/cancel could otherwise slip in and let a
+        // receipt land against a dead order (booking stock the PO no longer wants
+        // and re-writing a Closed/Cancelled state back to PartiallyReceived). FOR
+        // UPDATE serialises this confirmation against setPurchaseOrderState; a
+        // Cancelled/Closed PO then refuses, and any movement we were about to write
+        // rolls back with the throw.
+        if (session.po_id != null) {
+            const poLock = await client.query(
+                'SELECT id, no, state FROM wms_purchase_orders WHERE id = $1 FOR UPDATE', [Number(session.po_id)]);
+            const po = poLock.rows && poLock.rows[0];
+            if (!po) throw createWmsError('WMS_UNKNOWN_PO', 'The purchase order for this receipt no longer exists.', 404);
+            if (po.state === 'Cancelled' || po.state === 'Closed') {
+                throw createWmsError('WMS_PO_NOT_RECEIVABLE',
+                    `A ${po.state} purchase order cannot receive stock. Reopen it or raise a new order.`, 409);
+            }
+        }
 
         const linesRes = await client.query(
             `SELECT l.*, i.product_name, i.size FROM wms_receiving_lines l

@@ -41,6 +41,17 @@
                     });
                     shell._toggleWired = true;
                 }
+                // §2 Refresh: a reload of a WMS deep link returns to the Warehouse OS
+                // instead of the legacy tower. Restored only when a session token
+                // exists, so the shell never boots (and never calls the API) pre-login.
+                try {
+                    if (btn && typeof localStorage !== 'undefined'
+                        && localStorage.getItem('wmsMode') === 'wms'
+                        && localStorage.getItem('authToken')
+                        && shell.state.mode !== 'wms') {
+                        shell.setMode('wms');
+                    }
+                } catch (e) {}
             };
             if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wireToggle);
             else wireToggle();
@@ -142,6 +153,23 @@
         return m && ROUTE_BY_ID[m] ? m : null;
     }
 
+    // The query half of a '#/route?k=v&k2=v2' hash. parseHash keeps only the
+    // route id (so sidebar highlighting never breaks); this supplies the
+    // dashboard drill-down filter the target screen applies on mount (§2).
+    function parseHashQuery(hash) {
+        if (typeof hash !== 'string') return {};
+        var qi = hash.indexOf('?');
+        if (qi === -1) return {};
+        var out = {};
+        hash.slice(qi + 1).split('&').forEach(function (pair) {
+            if (!pair) return;
+            var p = pair.split('=');
+            try { out[decodeURIComponent(p[0])] = decodeURIComponent((p[1] || '').replace(/\+/g, ' ')); }
+            catch (e) { out[p[0]] = p[1] || ''; }
+        });
+        return out;
+    }
+
     // Derive the flat capability list from the live /permissions/matrix payload
     // (roles → matrix rows list which roles hold each permission). No new auth.
     function capsFromMatrix(matrix, role) {
@@ -206,9 +234,16 @@
         var win = env.window || (typeof window !== 'undefined' ? window : {});
         var fetchImpl = env.fetch || (typeof fetch === 'function' ? fetch : null);
         var storage = env.storage || (typeof localStorage !== 'undefined' ? localStorage : null);
-        var location = env.location || (typeof location !== 'undefined' ? location : { hash: '' });
+        // A local `var location` shadows the browser global of the same name: inside
+        // this initialiser `typeof location` sees the hoisted local (undefined), so the
+        // old `typeof location !== 'undefined'` test fell through to a throwaway
+        // `{ hash: '' }`. navigate() then wrote the hash to that dead object — in a real
+        // browser the URL never changed, hashchange was never bound, and deep-link /
+        // Back / Forward / Refresh were all dead (§2). Resolve the real Location via
+        // `win` (which has no such self-reference); env.location still wins for tests.
+        var location = env.location || (win && win.location) || { hash: '' };
 
-        var state = { caps: [], role: null, status: null, routeId: null, booted: false, badges: {} };
+        var state = { caps: [], role: null, status: null, routeId: null, routeQuery: {}, booted: false, badges: {} };
 
         function getToken() { return storage ? (storage.getItem('authToken') || '') : ''; }
 
@@ -307,7 +342,7 @@
             var aside = doc.getElementById('wmsSidebar');
             if (!aside) return;
             aside.textContent = '';
-            aside.appendChild(h('div', { class: 'wms-brand', text: 'Warehouse OS' }));
+            aside.appendChild(h('div', { class: 'wms-brand', text: 'OFFCOMFRT Warehouse OS' }));
             var groups = sidebarGroups(caps);
             if (!groups.length) {
                 aside.appendChild(h('p', { class: 'wms-nav-empty', text: 'No warehouse screens are available for your role yet.' }));
@@ -371,12 +406,13 @@
         // Turn a snapshot tile ({value, unavailable, bad, warn, note}) into a
         // kpiGrid cell. An unavailable source reads "n/a · not yet supported",
         // never a fabricated zero (§H). Severity is by shape/word via CSS class.
-        function kpiFrom(name, t) {
+        function kpiFrom(name, t, key) {
+            var link = key ? DASH_LINKS[key] : null;
             if (!t || t.unavailable) {
-                return { label: name + ' — not yet supported', value: 'n/a', severity: '' };
+                return { label: name + ' — not yet supported', value: 'n/a', severity: '', unavailable: true, link: null };
             }
             var sev = t.bad ? 'bad' : (t.warn ? 'warn' : '');
-            return { label: name, value: fmtQty(t.value), severity: sev };
+            return { label: name, value: fmtQty(t.value), severity: sev, unavailable: false, link: link };
         }
 
         // §14.1 strip order, verbatim from the plan.
@@ -384,7 +420,7 @@
             ['uniqueSkus', 'Unique SKUs'], ['physicalUnits', 'Physical units'],
             ['sellable', 'Sellable'], ['availableToSell', 'Available to sell'],
             ['reserved', 'Reserved'], ['inPacking', 'In packing'],
-            ['qcHold', 'QC hold'], ['damaged', 'Damaged'],
+            ['qcHold', 'QC Hold'], ['damaged', 'Damaged'],
             ['inventoryValueAtCost', 'Inventory value at cost'], ['stockedOut', 'Stocked out'],
             ['lowStock', 'Low stock'], ['pendingInward', 'Pending inward']
         ];
@@ -395,6 +431,31 @@
             ['openExceptions', 'Open exceptions'], ['shortOrders', 'Short orders']
         ];
 
+        // §2/§14.1 drill-down targets. Only routes that exist, and only the filters
+        // the backend list endpoints actually honour (orders.status, adjustments.state,
+        // exceptions.status, products.search). Metrics without a clean destination
+        // (inventory value, packed today, short orders) are deliberately left out so a
+        // click never implies a filter that does not exist (§H: no fabrication).
+        var DASH_LINKS = {
+            uniqueSkus: { route: 'products' },
+            physicalUnits: { route: 'products' },
+            sellable: { route: 'products' },
+            availableToSell: { route: 'products' },
+            stockedOut: { route: 'products' },
+            lowStock: { route: 'products' },
+            reserved: { route: 'orders' },
+            inPacking: { route: 'station' },
+            qcHold: { route: 'qc' },
+            damaged: { route: 'qc' },
+            pendingInward: { route: 'purchase-orders' },
+            ordersAwaitingPacking: { route: 'orders', query: { status: 'pending' } },
+            packingNow: { route: 'station' },
+            wrongScansToday: { route: 'performance' },
+            adjustmentsToday: { route: 'adjustments' },
+            adjustmentsAwaitingApproval: { route: 'adjustments', query: { state: 'Pending' } },
+            openExceptions: { route: 'exceptions' }
+        };
+
         function openSkuDetail(skuKey) {
             return api('/skus/' + encodeURIComponent(skuKey)).then(function (d) {
                 var body = h('div');
@@ -402,7 +463,7 @@
                 body.appendChild(h('p', { class: 'wms-muted', text: (d.productName || '') + ' · ' + (d.size || '') }));
                 var facts = [
                     ['Physical', d.physical], ['Sellable', b.Sellable], ['Reserved', d.reserved],
-                    ['Available', d.available], ['In packing', b.Packing], ['QC hold', b.QCHold],
+                    ['Available', d.available], ['In packing', b.Packing], ['QC Hold', b.QCHold],
                     ['Damaged', b.Damaged], ['Shopify (computed)', d.shopify], ['Legacy qty', d.legacyQuantity]
                 ];
                 body.appendChild(tbl([{ key: 'k', label: 'Figure' }, { key: 'v', label: 'Value', align: 'right', render: function (r) { return fmtQty(r.v); } }], facts.map(function (f) { return { k: f[0], v: f[1] }; }), { empty: 'No balances recorded.' }));
@@ -420,19 +481,60 @@
             head.appendChild(h('h3', { text: 'Warehouse dashboard' }));
             var stamp = h('span', { class: 'wms-muted', text: 'Loading live figures…' });
             head.appendChild(stamp);
+            var bucketHost = h('div', { class: 'wms-buckets' });
             var posHost = h('div', { class: 'wms-strip' });
             var flowHost = h('div', { class: 'wms-strip' });
             var panelHost = h('div', { class: 'wms-panels' });
-            card.appendChild(head); card.appendChild(posHost); card.appendChild(flowHost); card.appendChild(panelHost);
+            card.appendChild(head); card.appendChild(bucketHost); card.appendChild(posHost); card.appendChild(flowHost); card.appendChild(panelHost);
             container.appendChild(card);
 
             function load() {
                 return api('/dashboard').then(function (d) {
-                    posHost.textContent = ''; flowHost.textContent = ''; panelHost.textContent = '';
+                    posHost.textContent = ''; flowHost.textContent = ''; panelHost.textContent = ''; bucketHost.textContent = '';
+                    // The four approved buckets, surfaced as prominent cards (§2). These
+                    // are the SAME figures already in the Position strip — re-presented
+                    // clearly, not new metrics. Physical/Reserved/Available beneath come
+                    // from the existing aggregate tiles; nothing is recomputed here.
+                    var pos = d.position || {};
+                    var bucketDefs = [
+                        { key: 'sellable', label: 'Sellable', t: pos.sellable, hint: 'On the shelf, ready to sell' },
+                        { key: 'inPacking', label: 'Packing', t: pos.inPacking, hint: 'Committed to open pack sessions' },
+                        { key: 'qcHold', label: 'QC Hold', t: pos.qcHold, hint: 'Awaiting a quality decision' },
+                        { key: 'damaged', label: 'Damaged', t: pos.damaged, hint: 'Quarantined, never sold' }
+                    ];
+                    bucketHost.appendChild(h('div', { class: 'wms-strip-title', text: 'Stock buckets' }));
+                    var bgrid = h('div', { class: 'wms-bucket-grid' });
+                    bucketDefs.forEach(function (bk) {
+                        var sev = bk.t && bk.t.bad ? ' is-bad' : '';
+                        // §2 buckets must be clickable into the correct existing screen.
+                        var link = DASH_LINKS[bk.key];
+                        var nav = !!(link && bk.t && !bk.t.unavailable && isPermitted(state.caps, ROUTE_BY_ID[link.route]));
+                        var cell = h('div', { class: 'wms-bucket-card' + sev + (nav ? ' is-link' : '') });
+                        if (nav) { cell.setAttribute('role', 'button'); cell.setAttribute('tabindex', '0'); cell.setAttribute('data-nav', link.route); }
+                        cell.appendChild(h('div', { class: 'wms-bucket-name', text: bk.label }));
+                        cell.appendChild(h('div', { class: 'wms-bucket-value', text: kpiFrom(bk.label, bk.t).value }));
+                        cell.appendChild(h('div', { class: 'wms-bucket-hint', text: bk.hint }));
+                        if (nav) {
+                            (function (target) {
+                                var go = function () { navigate(target.route, target.query || null); };
+                                cell.addEventListener('click', go);
+                                cell.addEventListener('keydown', function (e) { if (e && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); go(); } });
+                            })(link);
+                        }
+                        bgrid.appendChild(cell);
+                    });
+                    bucketHost.appendChild(bgrid);
+                    bucketHost.appendChild(h('div', { class: 'wms-bucket-derived' }, [
+                        h('span', { text: 'Physical ' + (kpiFrom('', pos.physicalUnits).value) }),
+                        h('span', { class: 'wms-bucket-sep', text: '·' }),
+                        h('span', { text: 'Available ' + (kpiFrom('', pos.availableToSell).value) }),
+                        h('span', { class: 'wms-bucket-sep', text: '·' }),
+                        h('span', { text: 'Reserved ' + (kpiFrom('', pos.reserved).value) })
+                    ]));
                     posHost.appendChild(h('div', { class: 'wms-strip-title', text: 'Position' }));
-                    posHost.appendChild(kpiGrid(POSITION_ORDER.map(function (p) { return kpiFrom(p[1], d.position && d.position[p[0]]); })));
+                    posHost.appendChild(kpiGrid(POSITION_ORDER.map(function (p) { return kpiFrom(p[1], d.position && d.position[p[0]], p[0]); })));
                     flowHost.appendChild(h('div', { class: 'wms-strip-title', text: 'Flow · today' }));
-                    flowHost.appendChild(kpiGrid(FLOW_ORDER.map(function (p) { return kpiFrom(p[1], d.flow && d.flow[p[0]]); })));
+                    flowHost.appendChild(kpiGrid(FLOW_ORDER.map(function (p) { return kpiFrom(p[1], d.flow && d.flow[p[0]], p[0]); })));
 
                     var low = (d.panels && d.panels.lowAndOut) || [];
                     var lowCard = h('div', { class: 'ict-card' }, [
@@ -441,7 +543,7 @@
                             { key: 'skuKey', label: 'SKU' },
                             { key: 'available', label: 'Available', align: 'right', render: function (r) { return fmtQty(r.available); } },
                             { key: 'reorderLevel', label: 'Reorder at', align: 'right', render: function (r) { return fmtQty(r.reorderLevel); } }
-                        ], low, { empty: 'Nothing below its reorder point.', click: function (r) { openSkuDetail(r.skuKey); } })
+                        ], low, { empty: 'Nothing below its reorder point.', click: function (r) { navigate('products', { search: r.skuKey }); } })
                     ]);
                     var lc = d.panels && d.panels.ledgerCheck;
                     var ledgerText, ledgerSev = '';
@@ -452,7 +554,22 @@
                         h('h4', { text: 'Ledger check' }),
                         h('p', { text: ledgerText })
                     ]);
-                    panelHost.appendChild(lowCard); panelHost.appendChild(ledgerCard);
+                    // Third §14.1 panel. No producer assigns a "Short" order status yet,
+                    // so it renders the honest unavailable note rather than an empty
+                    // table pretending the feed exists (§14/§H).
+                    var so = d.panels && d.panels.shortOrders;
+                    var soRows = so && (so.rows || so.items);
+                    var shortCard = h('div', { class: 'ict-card' }, [h('h4', { text: 'Short orders' })]);
+                    if (Array.isArray(soRows)) {
+                        shortCard.appendChild(tbl([
+                            { key: 'orderId', label: 'Order' },
+                            { key: 'name', label: 'Customer' },
+                            { key: 'shortQty', label: 'Short by', align: 'right', render: function (r) { return fmtQty(r.shortQty); } }
+                        ], soRows, { empty: 'No short orders.', click: function (r) { navigate('orders'); } }));
+                    } else {
+                        shortCard.appendChild(h('p', { class: 'wms-muted', text: (so && so.note) || 'Short orders are not tracked yet.' }));
+                    }
+                    panelHost.appendChild(lowCard); panelHost.appendChild(shortCard); panelHost.appendChild(ledgerCard);
 
                     stamp.textContent = 'Live · ' + fmtDate(d.generatedAt);
                 }, function (err) {
@@ -476,7 +593,11 @@
             card.appendChild(bar); card.appendChild(tableHost); card.appendChild(moreHost);
             container.appendChild(card);
 
-            var cursor = null, acc = [], loading = false, term = '';
+            var cursor = null, acc = [], loading = false;
+            // A dashboard drill-down can seed a search filter via the hash (§2).
+            var rq = state.routeQuery || {};
+            var term = (rq.search || '').trim();
+            if (term) input.value = term;
             var COLS = [
                 { key: 'skuKey', label: 'SKU' },
                 { key: 'productName', label: 'Product' },
@@ -485,7 +606,7 @@
                 { key: 'reserved', label: 'Reserved', align: 'right', render: function (r) { return fmtQty(r.reserved); } },
                 { key: 'available', label: 'Available', align: 'right', render: function (r) { return fmtQty(r.available); } },
                 { key: 'packing', label: 'Packing', align: 'right', render: function (r) { return fmtQty(r.buckets && r.buckets.Packing); } },
-                { key: 'qc', label: 'QC', align: 'right', render: function (r) { return fmtQty(r.buckets && r.buckets.QCHold); } },
+                { key: 'qc', label: 'QC Hold', align: 'right', render: function (r) { return fmtQty(r.buckets && r.buckets.QCHold); } },
                 { key: 'damaged', label: 'Damaged', align: 'right', render: function (r) { return fmtQty(r.buckets && r.buckets.Damaged); } }
             ];
             function render() {
@@ -585,6 +706,10 @@
                 searchCtl.el.addEventListener('keydown', function (e) { if (e && e.key === 'Enter') run(); });
             }
             controls.forEach(function (c) { if (c.el.tagName === 'select') c.el.addEventListener('change', function () { load(true); }); });
+            // A dashboard drill-down carries its filter through the hash (§2); seed the
+            // matching control before the first load so the listed records match the metric.
+            var rq = state.routeQuery || {};
+            controls.forEach(function (c) { if (rq[c.key] != null && rq[c.key] !== '') { c.el.value = rq[c.key]; } });
             load(true);
             // Expose a refresh handle so a write action can re-pull without remount.
             return { reload: function () { return load(true); } };
@@ -2203,11 +2328,19 @@
             SCREENS[id](container);
         }
 
-        function navigate(id) {
+        function navigate(id, query) {
+            query = query || null;
             if (location && ('hash' in location)) {
-                var next = '#/' + id;
+                var qs = query ? Object.keys(query).map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(query[k]); }).join('&') : '';
+                var next = '#/' + id + (qs ? ('?' + qs) : '');
                 if (location.hash !== next) { location.hash = next; }
             }
+            // Set the active route BEFORE rebuilding the sidebar: buildSidebar marks
+            // is-active off state.routeId, so doing it after renderRoute (which used
+            // to be the only setter) highlighted the PREVIOUS screen — the confirmed
+            // off-by-one bug (Dashboard content, Locations highlighted).
+            state.routeId = id;
+            state.routeQuery = query || {};
             buildSidebar(state.caps);
             renderRoute(id);
         }
@@ -2215,7 +2348,11 @@
         function onHashChange() {
             var id = parseHash(location.hash);
             if (!id) { id = defaultRouteId(state.caps); }
-            if (id) { state.routeId = id; buildSidebar(state.caps); renderRoute(id); }
+            var q = parseHashQuery(location.hash);
+            // navigate() already painted this route; skip the echo so a click does not
+            // double-render. Back/forward to a different hash (route or filter) re-renders.
+            var sameQuery = JSON.stringify(q) === JSON.stringify(state.routeQuery || {});
+            if (id && (id !== state.routeId || !sameQuery)) { state.routeId = id; state.routeQuery = q; buildSidebar(state.caps); renderRoute(id); }
         }
 
         function boot(opts) {
@@ -2224,9 +2361,17 @@
             return detectCaps().then(function () {
                 state.booted = true;
                 bindLegacyToggle();
-                if (location && location.addEventListener) location.addEventListener('hashchange', onHashChange);
+                // hashchange fires on window, not on the Location object (a Location is
+                // not an EventTarget, so location.addEventListener is undefined). Binding
+                // to `location` meant Back/Forward changed the URL but never re-rendered
+                // the screen (§2). Bind to the window and keep the listener idempotent so
+                // a re-boot never double-subscribes.
+                if (win && win.addEventListener && !state._hashBound) {
+                    win.addEventListener('hashchange', onHashChange);
+                    state._hashBound = true;
+                }
                 var initial = opts.route || parseHash(location && location.hash) || defaultRouteId(state.caps);
-                if (initial) navigate(initial);
+                if (initial) navigate(initial, opts.route ? null : parseHashQuery(location && location.hash));
                 else buildSidebar(state.caps);
                 return state;
             });
@@ -2241,16 +2386,44 @@
             var app = doc.getElementById('wmsApp');
             var legacy = LEGACY_IDS.map(function (i) { return doc.getElementById(i); }).filter(Boolean);
             var btn = doc.getElementById('wmsToggle');
+            var title = doc.getElementById('inventoryTitle');
             var wmsOn = mode === 'wms';
             if (app) app.hidden = !wmsOn;
             legacy.forEach(function (el) { el.style.display = wmsOn ? 'none' : ''; });
+            // §5 naming: the new system is OFFCOMFRT Warehouse OS; the old one is
+            // only ever shown as Legacy Inventory Control Tower (a rollback path).
             if (btn) {
-                btn.textContent = wmsOn ? 'Legacy Control Tower' : 'Warehouse (WMS)';
+                btn.textContent = wmsOn ? 'Legacy Inventory Control Tower' : 'OFFCOMFRT Warehouse OS';
                 btn.setAttribute('data-mode', wmsOn ? 'wms' : 'legacy');
             }
+            if (title) title.textContent = wmsOn ? 'OFFCOMFRT Warehouse OS' : 'Legacy Inventory Control Tower';
             state.mode = mode;
+            // §2 Refresh: remember the opt-in so a reload of a WMS deep link returns
+            // to the Warehouse OS instead of dropping to the legacy tower. Written on
+            // an explicit toggle only; restored (guarded by a live token) in wireToggle.
+            try { if (storage) storage.setItem('wmsMode', mode); } catch (e) {}
             if (wmsOn && !state.booted) boot();
             if (wmsOn && !state.routeId) onHashChange();
+            // §2 Refresh (deep-link): the shell renders inside #inventoryView, which the
+            // hub keeps hidden until the operator opens Inventory. A restored session calls
+            // setMode('wms') before that happens, so the Warehouse OS was present in the DOM
+            // but invisible (0 height). Reveal it through the hub's own entry point so nav
+            // highlighting stays correct, then boot the route. Guarded so fake-DOM tests and
+            // the legacy path are untouched: only runs in a real browser with an inventory
+            // trigger, and never when the view is already open.
+            if (wmsOn) {
+                try {
+                    var iv = doc && doc.getElementById && doc.getElementById('inventoryView');
+                    if (iv && iv.style && iv.style.display !== 'block') {
+                        var invBtn = doc.getElementById && doc.getElementById('inventoryBtn');
+                        if (invBtn && typeof invBtn.click === 'function' && typeof win.showInventoryView === 'function') {
+                            invBtn.click();
+                        } else if (typeof win.showInventoryView === 'function') {
+                            win.showInventoryView();
+                        }
+                    }
+                } catch (e) {}
+            }
         }
         function bindLegacyToggle() {
             if (doc.getElementById('wmsToggle') && state._toggleBound) return;
@@ -2356,9 +2529,20 @@
         function kpiGrid(tiles) {
             var grid = h('div', { class: 'ict-kpis' });
             (tiles || []).forEach(function (t) {
-                var cell = h('div', { class: 'ict-kpi' + (t.severity ? ' is-' + t.severity : '') });
+                // §2/§4: a real tile with an existing, permitted destination is a link;
+                // n/a tiles and metrics without a clean screen stay static (no fake filter).
+                var nav = !!(t.link && !t.unavailable && isPermitted(state.caps, ROUTE_BY_ID[t.link.route]));
+                var cell = h('div', { class: 'ict-kpi' + (t.severity ? ' is-' + t.severity : '') + (nav ? ' is-link' : '') });
+                if (nav) { cell.setAttribute('role', 'button'); cell.setAttribute('tabindex', '0'); cell.setAttribute('data-nav', t.link.route); }
                 cell.appendChild(h('div', { class: 'ict-kpi-value', text: t.value }));
                 cell.appendChild(h('div', { class: 'ict-kpi-label', text: t.label }));
+                if (nav) {
+                    (function (target) {
+                        var go = function () { navigate(target.route, target.query || null); };
+                        cell.addEventListener('click', go);
+                        cell.addEventListener('keydown', function (e) { if (e && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); go(); } });
+                    })(t.link);
+                }
                 grid.appendChild(cell);
             });
             return grid;
@@ -2388,7 +2572,7 @@
             ROUTES: ROUTES, ROUTE_BY_ID: ROUTE_BY_ID, GROUP_ORDER: GROUP_ORDER,
             can: can, isPermitted: isPermitted, isShown: isShown,
             sidebarGroups: sidebarGroups, defaultRouteId: defaultRouteId,
-            parseHash: parseHash, capsFromMatrix: capsFromMatrix,
+            parseHash: parseHash, parseHashQuery: parseHashQuery, capsFromMatrix: capsFromMatrix,
             esc: esc, uuid: uuid, fmtDate: fmtDate, fmtMoney: fmtMoney,
             createWms: createWms,
             api: api, boot: boot, navigate: navigate, setMode: setMode,
@@ -2406,7 +2590,7 @@
         ROUTES: ROUTES, ROUTE_BY_ID: ROUTE_BY_ID, GROUP_ORDER: GROUP_ORDER,
         can: can, isPermitted: isPermitted, isShown: isShown,
         sidebarGroups: sidebarGroups, defaultRouteId: defaultRouteId,
-        parseHash: parseHash, capsFromMatrix: capsFromMatrix,
+        parseHash: parseHash, parseHashQuery: parseHashQuery, capsFromMatrix: capsFromMatrix,
         esc: esc, uuid: uuid, fmtDate: fmtDate, fmtMoney: fmtMoney,
         createWms: createWms
     };

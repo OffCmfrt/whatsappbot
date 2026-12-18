@@ -76,9 +76,19 @@ function normaliseSide(side, label) {
 
 /** Accepts an integer id or a location code; returns { id, code }. */
 async function resolveLocation(client, location) {
+    // §7 audit finding 8: a stock movement takes a FOR SHARE row lock on the
+    // location and re-checks its status under that lock. setLocationStatus locks
+    // the same row EXCLUSIVELY when deactivating, so the two serialise: a movement
+    // that reads Active cannot have the location deactivated underneath it, and a
+    // deactivation cannot pass while a movement is mid-flight. FOR SHARE (not FOR
+    // UPDATE) so two concurrent movements touching the same location never deadlock
+    // (SHARE is compatible with SHARE); only a SHARE-vs-exclusive deactivation
+    // blocks. This is the missing half of "a location cannot both deactivate and
+    // receive stock at once" — the earlier "SKU row lock guarantees it" reasoning was
+    // wrong because the location lives on a different table.
     if (typeof location === 'number' || /^\d+$/.test(String(location))) {
         const res = await client.query(
-            'SELECT id, code, status FROM wms_locations WHERE id = $1',
+            'SELECT id, code, status FROM wms_locations WHERE id = $1 FOR SHARE',
             [Number(location)]
         );
         const row = res.rows && res.rows[0];
@@ -90,8 +100,17 @@ async function resolveLocation(client, location) {
         }
         return { id: Number(row.id), code: row.code };
     }
-    const found = await identity.resolveLocationId(client, location);
-    return { id: found.id, code: found.code };
+    const normalized = identity.normalizeLocationCode(location);
+    const found = await client.query(
+        'SELECT id, code, status FROM wms_locations WHERE code = $1 FOR SHARE', [normalized]);
+    const frow = found.rows && found.rows[0];
+    if (!frow) {
+        throw createWmsError('WMS_UNKNOWN_LOCATION', `Location "${normalized}" does not exist.`, 404);
+    }
+    if (frow.status !== 'Active') {
+        throw createWmsError('WMS_LOCATION_INACTIVE', `Location "${normalized}" is not active.`, 409);
+    }
+    return { id: Number(frow.id), code: frow.code };
 }
 
 function validateShape({ type, qty, idempotencyKey }) {
@@ -280,8 +299,8 @@ async function moveOnClient(client, input = {}) {
         }
     }
 
-    // Each side is resolved exactly once. The SKU row lock already guarantees
-    // the location cannot change underneath us between the two uses below.
+    // Each side is resolved exactly once, under a FOR SHARE lock (see §7 finding 8
+    // in resolveLocation) so a concurrent deactivation cannot race the destination.
     const fromResolved = fromSide.location === null ? null : await resolveLocation(client, fromSide.location);
     const toResolved = toSide.location === null ? null : await resolveLocation(client, toSide.location);
     const fromLoc = fromResolved ? fromResolved.id : null;

@@ -70,21 +70,23 @@ test('a packer cannot approve anything, so a pack cannot self-authorise', () => 
     assert.equal(perms.roleHasPermission('packer', 'pack.orders'), true, '…but may still pack');
 });
 
-test('a receiver cannot pack, and a packer cannot receive inward', () => {
+test('a receiver cannot pack, a packer cannot receive, a packing head cannot receive', () => {
     assert.equal(perms.roleHasPermission('receiver', 'pack.orders'), false);
     assert.equal(perms.roleHasPermission('packer', 'inward.receive'), false);
-    assert.equal(perms.roleHasPermission('packing_head', 'inward.receive'), true);
+    // §17: Packing Head supervises packs; receiving inward is not its capability.
+    assert.equal(perms.roleHasPermission('packing_head', 'inward.receive'), false);
+    assert.equal(perms.roleHasPermission('packing_head', 'pack.supervise'), true);
 });
 
-test('direct ledger writes stay with the three senior roles', () => {
+test('the generic ledger.move endpoint is admin-only (§17)', () => {
     assert.deepEqual(perms.ROLES.filter((r) => perms.roleHasPermission(r, 'ledger.move')),
-        ['admin', 'warehouse_manager', 'inventory_manager']);
+        ['admin']);
 });
 
 test('requesting an adjustment and approving one are different grants', () => {
     // The reference requires a second pair of eyes on any stock change.
-    assert.equal(perms.roleHasPermission('receiver', 'adjustment.request'), true);
-    assert.equal(perms.roleHasPermission('receiver', 'adjustment.approve'), false);
+    assert.equal(perms.roleHasPermission('inventory_manager', 'adjustment.request'), true);
+    assert.equal(perms.roleHasPermission('inventory_manager', 'adjustment.approve'), false);
     assert.equal(perms.roleHasPermission('warehouse_manager', 'adjustment.approve'), true);
 });
 
@@ -188,4 +190,55 @@ test('an empty operator list is an error, not a free pass', () => {
         () => perms.assertLastAdminRemains({ operators: [], targetUsername: 'sarvesh', nextRole: 'viewer' }),
         (err) => err.code === 'WMS_IDENTITY_REQUIRED'
     );
+});
+
+// ── §17 authoritative crosswalk ───────────────────────────────────────────
+// The plan §17 grid is the source of truth: 24 dotted capabilities, catalog.view
+// DERIVED (§14), ledger.move not a general write. These assertions lock the
+// implementation to that grid exactly, so no role can silently gain authority.
+
+const S17_BASE = {
+    admin: ['catalog.edit', 'labels.print', 'labels.reprint', 'barcode.replace', 'inward.receive',
+        'inward.approve_excess', 'qc.decide', 'stock.transfer', 'locations.edit', 'orders.create_manual',
+        'orders.label', 'pack.orders', 'pack.supervise', 'adjustment.request', 'adjustment.approve',
+        'count.run', 'count.approve', 'video.view', 'forecast.edit', 'po.edit', 'reports.view',
+        'users.manage', 'audit.view', 'config.edit', 'ledger.move'],
+    warehouse_manager: ['catalog.edit', 'labels.print', 'labels.reprint', 'barcode.replace', 'inward.receive',
+        'inward.approve_excess', 'qc.decide', 'stock.transfer', 'locations.edit', 'orders.create_manual',
+        'orders.label', 'pack.orders', 'pack.supervise', 'adjustment.request', 'adjustment.approve',
+        'count.run', 'count.approve', 'video.view', 'forecast.edit', 'po.edit', 'reports.view', 'audit.view'],
+    inventory_manager: ['catalog.edit', 'labels.print', 'labels.reprint', 'inward.receive',
+        'inward.approve_excess', 'qc.decide', 'stock.transfer', 'locations.edit', 'orders.create_manual',
+        'orders.label', 'adjustment.request', 'count.run', 'forecast.edit', 'po.edit', 'reports.view'],
+    packing_head: ['labels.print', 'pack.orders', 'pack.supervise', 'adjustment.request', 'count.run', 'reports.view'],
+    receiver: ['labels.print', 'inward.receive', 'qc.decide', 'stock.transfer', 'count.run'],
+    packer: ['pack.orders'],
+    viewer: ['reports.view'],
+};
+// Derived visibility per §14 (holds any of catalog.edit / reports.view / labels.print).
+const DERIVES_VIEW = ['catalog.edit', 'reports.view', 'labels.print'];
+
+test('§17: exactly 24 capabilities + catalog.view (derived) + ledger.move (admin)', () => {
+    const verbs = Object.keys(perms.PERMISSIONS);
+    // The 24 §17 capabilities are the vocabulary minus the two documented extras.
+    const base24 = verbs.filter((v) => v !== 'catalog.view' && v !== 'ledger.move');
+    assert.equal(base24.length, 24, `expected 24 base capabilities, found ${base24.length}`);
+    assert.ok(verbs.includes('catalog.view'), 'catalog.view stays as a derived vocabulary entry');
+    assert.ok(verbs.includes('ledger.move'), 'ledger.move stays as the admin-only generic verb');
+});
+
+test('§17: every role grant equals the original matrix (catalog.view derived, nothing extra)', () => {
+    for (const role of perms.ROLES) {
+        const base = [...S17_BASE[role]].sort();
+        const expected = [...base];
+        if (DERIVES_VIEW.some((p) => S17_BASE[role].includes(p))) expected.push('catalog.view');
+        assert.deepEqual(perms.permissionsFor(role).sort(), expected.sort(),
+            `${role} grant list diverges from §17`);
+    }
+});
+
+test('§17: Packer holds no catalogue visibility (not even derived)', () => {
+    assert.equal(perms.roleHasPermission('packer', 'catalog.view'), false);
+    assert.equal(perms.roleHasPermission('packer', 'reports.view'), false);
+    assert.deepEqual(perms.permissionsFor('packer'), ['pack.orders']);
 });

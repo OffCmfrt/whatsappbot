@@ -448,6 +448,15 @@ async function completeSession(dbPool, { sessionId, actor = 'system', now = new 
         if (session.status !== 'Open' && session.status !== 'Exception') {
             throw createWmsError('WMS_SESSION_CLOSED', `This session is ${session.status}; it cannot be completed.`, 409);
         }
+        // §7 audit finding 3: a mid-pack cancellation must win over completion. This
+        // read is under the FOR UPDATE row lock taken above, and flagCancelPending
+        // UPDATEs the same row, so the two serialise: whichever commits first decides.
+        // If the cancel landed first we refuse (abort is the only safe close); if the
+        // completion commits first the session is no longer Open so the cancel UPDATE
+        // matches nothing. A cancelled order can therefore never complete packing.
+        if (session.cancel_pending === true) {
+            throw createWmsError('WMS_GATE_CANCEL_PENDING', 'This order was cancelled while packing. Abort the session instead of completing it.', 409);
+        }
         const failure = await evaluateGates(client, session, { requireVideo });
         if (failure) {
             // Gate 5 (version) is checked against live reservations only after the

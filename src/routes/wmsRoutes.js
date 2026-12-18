@@ -36,6 +36,7 @@ const db = require('../database/db');
 const auth = require('../middleware/auth');
 const ledgerDb = require('../services/wms/ledger-db');
 const reservationsDb = require('../services/wms/reservations-db');
+const shortOrdersDb = require('../services/wms/shortOrders-db');
 const locationsDb = require('../services/wms/locations-db');
 const reconcile = require('../services/wms/reconcile');
 const settings = require('../services/wms/settings');
@@ -73,6 +74,7 @@ function createRouter(overrides = {}) {
         logOperatorActivity: auth.logOperatorActivity,
         ledgerDb,
         reservationsDb,
+        shortOrdersDb,
         locationsDb,
         reconcile,
         settings,
@@ -162,6 +164,17 @@ function createRouter(overrides = {}) {
     function idemKey(req) {
         const b = bodyOf(req);
         return b.idempotencyKey || req.headers['idempotency-key'] || null;
+    }
+
+    // §9.7: after any event that can add stock, replay the short queue. Always
+    // non-fatal — a replay failure must never turn a successful receiving/QC/
+    // adjustment/count write into a 500. Inert unless wms_short_orders_enabled.
+    async function safeReplayShortOrders(req) {
+        try {
+            return await deps.shortOrdersDb.replayPending(deps.pool, { actor: req.wms && req.wms.username });
+        } catch (_) {
+            return null;
+        }
     }
 
     // ── authentication and the WMS permission gate ─────────────────────────
@@ -611,9 +624,23 @@ function createRouter(overrides = {}) {
 
     router.post('/reservations', wmsCan('orders.create_manual', { ledger: true }), asyncRoute(async (req, res) => {
         const body = bodyOf(req);
-        const result = await deps.reservationsDb.reserveOrder(deps.pool, {
-            orderRef: body.orderRef, source: body.source || null, items: body.items, actor: req.wms.username
-        });
+        let result;
+        try {
+            result = await deps.reservationsDb.reserveOrder(deps.pool, {
+                orderRef: body.orderRef, source: body.source || null, items: body.items, actor: req.wms.username
+            });
+        } catch (err) {
+            // All-or-nothing shortage: reserve nothing (unchanged), but when the
+            // §9.7 queue is enabled record the order as Short so it replays once
+            // stock arrives. With the flag off the 409 propagates untouched.
+            if (err && err.code === 'WMS_SHORT_STOCK' && await deps.settings.isShortOrdersEnabled(deps.pool)) {
+                await deps.shortOrdersDb.recordShort(deps.pool, {
+                    orderRef: body.orderRef, source: body.source || null, items: body.items,
+                    detail: err.message, actor: req.wms.username
+                }).catch(() => { /* the 409 is the honest answer regardless */ });
+            }
+            throw err;
+        }
         deps.logOperatorActivity(req, 'wms.reservation.create', String(body.orderRef || ''));
         res.status(201).json({ success: true, ...result });
     }));
@@ -664,10 +691,43 @@ function createRouter(overrides = {}) {
     /** Cancellation before packing: release the reservation, move no stock. */
     router.post('/reservations/cancel', wmsCan('pack.orders', { ledger: true }), asyncRoute(async (req, res) => {
         const body = bodyOf(req);
-        const result = await deps.reservationsDb.cancelOrder(deps.pool, {
-            orderRef: body.orderRef, skuKey: body.skuKey || null, actor: req.wms.username
-        });
+        let result, cancelErr = null;
+        try {
+            result = await deps.reservationsDb.cancelOrder(deps.pool, {
+                orderRef: body.orderRef, skuKey: body.skuKey || null, actor: req.wms.username
+            });
+        } catch (err) { cancelErr = err; }
+        // Also drop the §9.7 short projection if this order is sitting in the queue
+        // (inert when the flag is off, so the original 404 still propagates).
+        const shortSync = await deps.shortOrdersDb.syncCancel(deps.pool, { orderRef: body.orderRef, actor: req.wms.username })
+            .catch(() => ({ updated: false }));
+        if (cancelErr) {
+            // A short order has no reservation to release; that is expected. Only
+            // report success when it really was in the short queue.
+            if (!(shortSync && shortSync.updated)) throw cancelErr;
+            deps.logOperatorActivity(req, 'wms.reservation.release', `${body.orderRef || ''} (short)`);
+            return res.json({ success: true, orderRef: String(body.orderRef || ''), released: 0, shortCancelled: true });
+        }
         deps.logOperatorActivity(req, 'wms.reservation.release', String(body.orderRef || ''));
+        res.json({ success: true, ...result });
+    }));
+
+    // ── §9.7 short-order queue (WMS-owned projection, flag-gated) ──────────
+    router.get('/short-orders', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
+        const listing = await deps.shortOrdersDb.listShort(deps.pool, { limit: req.query.limit });
+        res.json({ success: true, ...listing });
+    }));
+
+    router.get('/short-orders/:ref/events', wmsCan('catalog.view'), asyncRoute(async (req, res) => {
+        const events = await deps.shortOrdersDb.orderEvents(deps.pool, req.params.ref, { limit: req.query.limit });
+        res.json({ success: true, orderRef: String(req.params.ref), events });
+    }));
+
+    // Manual replay of the queue. Booked through the same reservation verb as a
+    // normal reserve (no new permission); returns how many orders recovered.
+    router.post('/short-orders/replay', wmsCan('orders.create_manual', { ledger: true }), asyncRoute(async (req, res) => {
+        const result = await deps.shortOrdersDb.replayPending(deps.pool, { actor: req.wms.username });
+        deps.logOperatorActivity(req, 'wms.short_orders.replay', `recovered ${result.recovered || 0}`);
         res.json({ success: true, ...result });
     }));
 
@@ -749,6 +809,7 @@ function createRouter(overrides = {}) {
             try { await deps.settings.setSetting(deps.pool, { key: 'count_mode', value: false, kind: 'boolean', actor: req.wms.username }); } catch (_) { /* non-fatal */ }
         }
         deps.logOperatorActivity(req, 'wms.count.approve', `${result.session.no} ${result.movements}m/${result.adjustmentsQueued}a`);
+        await safeReplayShortOrders(req);
         res.json({ success: true, ...result });
     }));
 
@@ -807,6 +868,7 @@ function createRouter(overrides = {}) {
             decision: 'Approved', reason: body.reason || null, ip: clientIp(req)
         });
         deps.logOperatorActivity(req, 'wms.adjustment.approve', String(adjustment.no || adjustment.id));
+        await safeReplayShortOrders(req);
         res.json({ success: true, adjustment });
     }));
 
@@ -841,6 +903,7 @@ function createRouter(overrides = {}) {
             idempotencyKey: idemKey(req), ip: clientIp(req)
         });
         deps.logOperatorActivity(req, 'wms.qc.decide', `${body.decision} ${body.skuKey} ×${body.qty}`);
+        await safeReplayShortOrders(req);
         res.json({ success: true, ...result });
     }));
 
@@ -873,6 +936,7 @@ function createRouter(overrides = {}) {
             idempotencyKey: idemKey(req), ip: clientIp(req)
         });
         deps.logOperatorActivity(req, 'wms.qc.damage_found', `${body.skuKey} ×${body.qty}`);
+        await safeReplayShortOrders(req);
         res.json({ success: true, ...result });
     }));
 
@@ -954,6 +1018,7 @@ function createRouter(overrides = {}) {
             sessionId: req.params.id, actor: req.wms.username, actorRole: req.wms.wmsRole, ip: clientIp(req)
         });
         deps.logOperatorActivity(req, 'wms.receiving.confirm', `${result.session.no} ${result.movements}m`);
+        await safeReplayShortOrders(req);
         res.json({ success: true, ...result });
     }));
 

@@ -239,6 +239,51 @@
 .wms-state.warn { border: 1px dashed #fff; }
 .wms-state.bad { border: 3px double #fff; text-transform: uppercase; letter-spacing: .03em; }
 
+/* Four-bucket model band (§2): the approved Sellable / Packing / QC Hold /
+ * Damaged figures, surfaced as prominent cards above the Position strip. Same
+ * monochrome language as .ict-kpi — larger value, a hairline box, severity by
+ * shape (a doubled left rule on a bad bucket), never hue. */
+.wms-buckets { margin-bottom: 1.4rem; }
+.wms-bucket-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--wms-line);
+    border: 1px solid var(--wms-line);
+    border-radius: 10px;
+    overflow: hidden;
+}
+.wms-bucket-card { background: var(--wms-panel); padding: 1.1rem 1.15rem; display: flex; flex-direction: column; gap: .2rem; }
+.wms-bucket-name {
+    font-family: "Archivo Narrow", Inter, sans-serif;
+    text-transform: uppercase; letter-spacing: .1em; font-size: .74rem; color: var(--wms-muted);
+}
+.wms-bucket-value {
+    font-family: "Archivo Narrow", Inter, sans-serif;
+    font-weight: 600; font-variant-numeric: tabular-nums;
+    font-size: 2.1rem; line-height: 1.05; color: var(--wms-text);
+}
+.wms-bucket-hint { font-size: .78rem; color: var(--wms-faint); }
+.wms-bucket-card.is-bad .wms-bucket-value { border-left: 4px double #fff; padding-left: .5rem; margin-left: -.1rem; }
+.wms-bucket-derived {
+    display: flex; flex-wrap: wrap; gap: .5rem; align-items: baseline;
+    margin-top: .55rem; font-size: .82rem; color: var(--wms-muted);
+    font-variant-numeric: tabular-nums;
+}
+.wms-bucket-derived span { color: var(--wms-text); }
+.wms-bucket-sep { color: var(--wms-faint) !important; }
+@media (max-width: 720px) { .wms-bucket-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* §2/§4 drill-down affordance: clickable bucket cards and KPI tiles. Monochrome —
+   an inset rule and an arrow, never a hue (§16). Keyboard focus stays visible. */
+.wms-bucket-card.is-link, .ict-kpi.is-link { cursor: pointer; position: relative; }
+.wms-bucket-card.is-link:hover, .ict-kpi.is-link:hover { box-shadow: inset 0 0 0 1px var(--wms-line); }
+.wms-bucket-card.is-link:focus-visible, .ict-kpi.is-link:focus-visible { outline: 2px solid var(--wms-line); outline-offset: -2px; }
+.wms-bucket-card.is-link:after, .ict-kpi.is-link:after {
+    content: '\2192'; position: absolute; top: .45rem; right: .55rem;
+    color: var(--wms-faint); font-size: .95rem; font-family: "Archivo Narrow", Inter, sans-serif;
+}
+
 /* print: hide chrome, expand tables, stamp footer (§16.3) */
 @media print {
     #wmsSidebar, #wmsToggle, .wms-toasts, .inv-header { display: none !important; }

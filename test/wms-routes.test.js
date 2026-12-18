@@ -190,7 +190,7 @@ test('only an admin or warehouse manager may change a setting', async () => {
 });
 
 test('the role is checked on every request, so a demotion applies on the next call', async () => {
-    let role = 'warehouse_manager';
+    let role = 'admin';
     const pool = {
         async query(sql, params) {
             if (/FROM hub_operators/.test(sql)) return { rows: [{ id: 5, username: 'sarvesh', wms_role: role, wms_status: 'Active', is_active: true }] };
@@ -202,7 +202,7 @@ test('the role is checked on every request, so a demotion applies on the next ca
     const body = { skuKey: 'o197-black-m', type: 'ADJUSTMENT', qty: 1, to: null, from: { location: 1, bucket: 'Sellable' } };
 
     const first = await call({ pool, deps, settings: { wms_ledger_enabled: true } }, 'POST', '/ledger/move', body);
-    assert.equal(first.status, 201, 'a warehouse manager holds ledger.move');
+    assert.equal(first.status, 201, 'the admin-only generic ledger.move is allowed for admin (§17)');
     role = 'viewer';
     const second = await call({ pool, deps, settings: { wms_ledger_enabled: true } }, 'POST', '/ledger/move', body);
     assert.equal(second.status, 403, 'the same session is refused once the row changes');
@@ -322,13 +322,13 @@ test('a malformed sku key is rejected before the database is asked', async () =>
 test('the operator that made the change is forwarded as the ledger actor', async () => {
     let seen = null;
     const res = await call({
-        operator: { wms_role: 'warehouse_manager' },
+        operator: { wms_role: 'admin' },
         settings: { wms_ledger_enabled: true },
         deps: { ledgerDb: { move: async (pool, input) => { seen = input; return { replayed: false, movement: { no: 12 }, totals: {}, changed: [] }; } } }
     }, 'POST', '/ledger/move', { skuKey: 'O197-Black-M', type: 'ADJUSTMENT', qty: 2 });
     assert.equal(res.status, 201);
     assert.equal(seen.actor, 'sarvesh', 'audit is attributed to the person, not to "system"');
-    assert.equal(seen.actorRole, 'warehouse_manager');
+    assert.equal(seen.actorRole, 'admin');
 });
 
 test('a replayed movement answers 200 while a fresh one answers 201', async () => {

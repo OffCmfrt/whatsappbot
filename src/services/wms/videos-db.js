@@ -124,6 +124,13 @@ async function completeVideo(dbPool, { videoId = null, orderRef = null, parts = 
         const merged = stored.length
             ? stored.map((p) => ({ partNo: Number(p.part_no), etag: p.etag, sha256: p.sha256 }))
             : (parts || []).map((p) => ({ partNo: Number(p.partNo), etag: p.etag, sha256: p.sha256 }));
+        // §7 audit finding 4 (database layer): the source of truth for "a part was
+        // uploaded" is wms_video_parts. A video may only reach Completed when it has
+        // registered parts; a caller cannot seal an empty (or fabricated) manifest.
+        // storage.completeUpload also rejects empties, so the two layers agree.
+        if (!merged.length) {
+            throw createWmsError('WMS_VIDEO_EMPTY_MANIFEST', 'No parts have been uploaded for this video, so it cannot be marked Completed.', 409);
+        }
         const result = storage.completeUpload({ backend: video.storage_backend, parts: merged });
         const res = await client.query(
             `UPDATE wms_videos SET status = 'Completed', uploaded_parts = $2, total_parts = $2, manifest_sha256 = $3,
@@ -365,9 +372,15 @@ async function purgeExpired(dbPool, { now = new Date(), limit = 50, fetchImpl = 
         try {
             const result = await withTransaction(dbPool, async (client) => {
                 const row = (await client.query(
-                    'SELECT legal_hold, purged_at, storage_backend, object_key_prefix FROM wms_videos WHERE id = $1 FOR UPDATE',
+                    'SELECT legal_hold, purged_at, retain_until, storage_backend, object_key_prefix FROM wms_videos WHERE id = $1 FOR UPDATE',
                     [Number(v.id)])).rows[0];
                 if (!row || row.legal_hold === true || row.purged_at) return { skipped: true };
+                // §7 audit finding 5: re-read retain_until UNDER the lock. The list
+                // pass above ran without one, so a markDelivered that extended this
+                // video's retention after listing (an RTO restock, a late delivery)
+                // must not be purged on the strength of a stale due-check. Only purge
+                // if the clock still reads expired against the same `now`.
+                if (!row.retain_until || new Date(row.retain_until) >= now) return { skipped: true };
                 const parts = (await client.query(
                     'SELECT object_key FROM wms_video_parts WHERE video_id = $1 AND object_key IS NOT NULL ORDER BY part_no',
                     [Number(v.id)])).rows;

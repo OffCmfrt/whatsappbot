@@ -368,6 +368,30 @@ CREATE TABLE IF NOT EXISTS wms_job_runs (
 -- no-op on a fresh table and repairs one that already exists.
 ALTER TABLE wms_job_runs ALTER COLUMN cadence TYPE VARCHAR(48);
 
+-- @@WMS_STEP@@
+-- ------------------------------------------------------------
+-- 13. §9.7 short-order queue — additive, WMS-owned, feature-flag inert.
+--     The production orders.status column is NEVER written here. Short / Synced /
+--     LabelPrinted are kept as a WMS-owned projection on the existing order
+--     registry (wms_order_refs), so no parallel order or reservation system is
+--     created. pending_reserve + placed_at drive the oldest-first replay; the
+--     immutable audit trail reuses wms_order_events. Every added column has a
+--     safe default, so pre-existing rows are untouched and the feature does
+--     nothing until wms_short_orders_enabled is turned on.
+-- ------------------------------------------------------------
+ALTER TABLE wms_order_refs ADD COLUMN IF NOT EXISTS wms_status      VARCHAR(24);
+ALTER TABLE wms_order_refs ADD COLUMN IF NOT EXISTS pending_reserve BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE wms_order_refs ADD COLUMN IF NOT EXISTS items           JSONB;
+ALTER TABLE wms_order_refs ADD COLUMN IF NOT EXISTS awb             VARCHAR(64);
+ALTER TABLE wms_order_refs ADD COLUMN IF NOT EXISTS last_detail     VARCHAR(500);
+ALTER TABLE wms_order_refs ADD COLUMN IF NOT EXISTS placed_at       TIMESTAMP;
+ALTER TABLE wms_order_refs ADD COLUMN IF NOT EXISTS updated_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
+-- Their own arrival time is the honest "placed" value for rows that predate the
+-- column, so the oldest-first replay ordering is never arbitrary.
+UPDATE wms_order_refs SET placed_at = created_at WHERE placed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_wms_or_short_queue
+    ON wms_order_refs (placed_at) WHERE pending_reserve = TRUE;
+
 COMMIT;
 
 -- ============================================================

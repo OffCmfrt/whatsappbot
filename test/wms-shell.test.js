@@ -353,10 +353,42 @@ test('setMode shows/hides the legacy eight tabs without altering them (legacy ac
     shell.setMode('wms');
     assert.equal(dom.getElementById('wmsApp').hidden, false, 'the WMS shell is shown');
     assert.equal(dom.getElementById('ictMain').style.display, 'none', 'legacy content is hidden while WMS is open');
-    assert.equal(dom.getElementById('wmsToggle').textContent, 'Legacy Control Tower');
+    assert.equal(dom.getElementById('wmsToggle').textContent, 'Legacy Inventory Control Tower',
+        'while WMS is open the toggle offers the rollback path by its §5 name');
     shell.setMode('legacy');
     assert.equal(dom.getElementById('wmsApp').hidden, true, 'returning to legacy re-mounts the tabs view');
     assert.notEqual(dom.getElementById('ictMain').style.display, 'none', 'legacy content shows again');
+});
+
+test('setMode reveals the hidden #inventoryView on a deep-link restore (refresh fix, §2)', () => {
+    const dom = makeDom(['wmsApp', 'wmsSidebar', 'wmsMain', 'inventoryView', 'inventoryBtn']);
+    let opened = 0;
+    const win = { showInventoryView() { opened += 1; dom.getElementById('inventoryView').style.display = 'block'; } };
+    const shell = Wms.createWms({
+        document: dom, window: win, location: { hash: '' },
+        fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ success: true, me: { wmsRole: 'viewer' }, matrix: [] }) })
+    });
+    shell.setMode('legacy');
+    assert.equal(opened, 0, 'legacy mode never opens the inventory view');
+    shell.setMode('wms');
+    assert.equal(opened, 1, 'entering WMS reveals the host inventory view so a restored shell is visible (§2 deep link)');
+    shell.setMode('wms');
+    assert.equal(opened, 1, 'an already-open view is not reopened');
+});
+
+test('navigate() highlights the clicked route, not the previous one (off-by-one regression, §5)', () => {
+    const dom = makeDom(['wmsSidebar', 'wmsMain']);
+    const shell = Wms.createWms({ document: dom, location: { hash: '' }, fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) }) });
+    shell.state.caps = ['count.run']; // sees Locations (any) + Stock counts
+    shell.state.routeId = 'locations';
+    shell.buildSidebar(shell.state.caps);   // Locations active first
+    shell.navigate('counts');               // then jump to Stock counts
+    const aside = dom.getElementById('wmsSidebar');
+    const countsLink = find(aside, (n) => n.attrs && n.attrs['data-route'] === 'counts');
+    const locLink = find(aside, (n) => n.attrs && n.attrs['data-route'] === 'locations');
+    assert.match(countsLink.attrs.class, /is-active/, 'the newly opened screen is the highlighted one');
+    assert.ok(!/is-active/.test(locLink.attrs.class), 'the previous screen is no longer highlighted');
+    assert.equal(shell.state.routeId, 'counts');
 });
 
 test('tbl renders rows or an explanatory empty state (§16.4)', () => {
@@ -406,6 +438,8 @@ test('dashboard screen renders ledger numbers and shows n/a (never a fake zero) 
         success: true, generatedAt: new Date().toISOString(),
         position: {
             uniqueSkus: { value: 3, unavailable: false }, sellable: { value: 12, unavailable: false },
+            physicalUnits: { value: 15, unavailable: false }, inPacking: { value: 1, unavailable: false },
+            qcHold: { value: 0, unavailable: false },
             availableToSell: { value: 9, unavailable: false }, reserved: { value: 3, unavailable: false },
             damaged: { value: 2, unavailable: false, bad: true },
             inventoryValueAtCost: { value: null, unavailable: true, note: 'no cost' },
@@ -434,8 +468,13 @@ test('dashboard screen renders ledger numbers and shows n/a (never a fake zero) 
     // 30 s timer into the rest of the suite (the DOM is already rendered).
     if (shell.state._poll && shell.state._poll.stop) shell.state._poll.stop();
     assert.ok(dashHits >= 1, 'the dashboard hit the /dashboard endpoint through the shared api()');
-    // Position + Flow strips rendered.
-    assert.deepEqual(textOf(main, /wms-strip-title/), ['Position', 'Flow · today']);
+    // §2 four-bucket band leads, then the §14.1 Position and Flow strips.
+    assert.deepEqual(textOf(main, /wms-strip-title/), ['Stock buckets', 'Position', 'Flow · today']);
+    // The four buckets are prominent cards showing the real figures (not the strip tiles).
+    const bucketNames = textOf(main, /wms-bucket-name/);
+    assert.deepEqual(bucketNames, ['Sellable', 'Packing', 'QC Hold', 'Damaged'], 'the four approved buckets, QC Hold spelled out (§2)');
+    const bucketValues = textOf(main, /wms-bucket-value/);
+    assert.deepEqual(bucketValues, ['12', '1', '0', '2'], 'each bucket card shows its real quantity');
     // A real ledger number is shown, not a placeholder.
     const kpiValues = textOf(main, /ict-kpi-value/);
     assert.ok(kpiValues.includes('12'), 'sellable 12 renders as a real figure');
@@ -444,12 +483,99 @@ test('dashboard screen renders ledger numbers and shows n/a (never a fake zero) 
     assert.ok(kpiValues.includes('n/a'), 'unavailable tiles render n/a');
     const labels = textOf(main, /ict-kpi-label/).join(' ');
     assert.match(labels, /Inventory value at cost — not yet supported/);
+    // §14.1 requires a Short-orders panel; with no source it states so honestly.
+    assert.match(textOf(main, /wms-panels h4|ict-card h4/).join(' ') + ' ' + (function t(n){return (n._text||'')+(n.children||[]).map(t).join(' ');})(main), /Short orders/);
     // Ledger-check footer states the clean result with the real movement count.
     const allText = []; (function walk(n) { if (n._text) allText.push(n._text); (n.children || []).forEach(walk); })(main);
     assert.match(allText.join(' '), /Clean[\s\S]*42[\s\S]*movements/);
     // Navigating away clears the stored poll handle.
     shell.renderRoute('labels');
     assert.equal(shell.state._poll, null, 'leaving the dashboard tears down its poll');
+});
+
+// ── §2/§4 dashboard drill-downs ─────────────────────────────────────────────
+
+test('parseHash keeps the route id while parseHashQuery recovers the drill-down filter (§2)', () => {
+    assert.equal(Wms.parseHash('#/exceptions?status=Open'), 'exceptions');
+    assert.deepEqual(Wms.parseHashQuery('#/exceptions?status=Open'), { status: 'Open' });
+    assert.deepEqual(Wms.parseHashQuery('#/products'), {}, 'no query is an empty filter set');
+    assert.deepEqual(Wms.parseHashQuery('#/orders?status=pending&search=a+m'), { status: 'pending', search: 'a m' }, 'a plus decodes to a space');
+});
+
+test('navigate() carries a filter into the hash and the target screen sends it to the API (§2)', async () => {
+    const dom = makeDom(['wmsSidebar', 'wmsMain']);
+    const loc = { hash: '' };
+    const urls = [];
+    const shell = Wms.createWms({
+        document: dom, location: loc, storage: { getItem: () => 'tok' },
+        fetch: (u) => { urls.push(u); return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ success: true, rows: [], nextCursor: null }) }); }
+    });
+    shell.state.caps = ['adjustment.request'];
+    shell.navigate('adjustments', { state: 'Pending' });
+    assert.equal(loc.hash, '#/adjustments?state=Pending', 'route + filter land in the URL hash');
+    assert.equal(shell.state.routeId, 'adjustments');
+    assert.deepEqual(shell.state.routeQuery, { state: 'Pending' }, 'the active filter is recorded');
+    const adj = find(dom.getElementById('wmsSidebar'), (n) => n.attrs && n.attrs['data-route'] === 'adjustments');
+    assert.match(adj.attrs.class, /is-active/, 'the sidebar highlights the drilled screen (§5)');
+    await flush(); await flush();
+    assert.ok(urls.some((u) => /\/adjustments\?/.test(u) && /state=Pending/.test(u)), 'the seeded filter is applied to the list request (§2 records match)');
+    // A filter-only change re-renders; a repeat does not double fire.
+    const before = urls.length;
+    shell.navigate('adjustments', { state: 'Pending' });
+    await flush(); await flush();
+    assert.ok(urls.length > before, 're-navigating still reloads the list (no stale rows)');
+});
+
+test('a Back/Forward hashchange re-renders the screen; the listener binds to window, not Location (§2)', async () => {
+    const dom = makeDom(['wmsSidebar', 'wmsMain']);
+    const loc = { hash: '#/products' };            // deep link the operator landed on
+    const handlers = {};
+    const win = { addEventListener: (t, fn) => { (handlers[t] = handlers[t] || []).push(fn); } };
+    const matrix = [{ permission: 'reports.view', granted: ['admin'] }, { permission: 'catalog.view', granted: ['admin'] }];
+    const shell = Wms.createWms({
+        document: dom, window: win, location: loc, storage: { getItem: () => 'tok' },
+        fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ success: true, me: { wmsRole: 'admin' }, matrix }) })
+    });
+    await shell.boot();
+    assert.ok(handlers.hashchange && handlers.hashchange.length,
+        'hashchange binds on the window (a Location is not an EventTarget, so binding location.addEventListener was silently a no-op)');
+    // A Back to #/dashboard must re-render, not merely change the URL.
+    loc.hash = '#/dashboard';
+    handlers.hashchange.forEach((fn) => fn());
+    await flush(); await flush();
+    assert.equal(shell.state.routeId, 'dashboard', 'the Back event drove a re-render to the dashboard route');
+    assert.ok(shell.state.booted, 'boot completed once, listener kept idempotent');
+});
+
+test('the Sellable bucket card is a clickable drill-down into Products; a gated bucket is not (§2/§17)', async () => {
+    const snapshot = {
+        success: true, generatedAt: new Date().toISOString(),
+        position: {
+            sellable: { value: 12, unavailable: false }, inPacking: { value: 1, unavailable: false },
+            qcHold: { value: 0, unavailable: false }, damaged: { value: 2, unavailable: false }
+        },
+        flow: {}, panels: { lowAndOut: [], ledgerCheck: { available: true, clean: true, movements: 1 } }
+    };
+    const dom = makeDom(['wmsSidebar', 'wmsMain']);
+    const loc = { hash: '' };
+    const shell = Wms.createWms({
+        document: dom, location: loc, storage: { getItem: () => 'tok' },
+        fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshot) })
+    });
+    shell.state.caps = ['reports.view', 'catalog.edit']; // no qc.decide
+    shell.renderRoute('dashboard');
+    await flush(); await flush();
+    if (shell.state._poll && shell.state._poll.stop) shell.state._poll.stop();
+    const sell = find(dom.getElementById('wmsMain'), (n) => n.attrs && /wms-bucket-card/.test(n.attrs.class || '') && n.attrs['data-nav'] === 'products');
+    assert.ok(sell, 'the Sellable bucket is a link pointing at Products');
+    sell.fire('click');
+    assert.equal(loc.hash, '#/products', 'clicking the bucket updates the hash');
+    assert.equal(shell.state.routeId, 'products');
+    const prod = find(dom.getElementById('wmsSidebar'), (n) => n.attrs && n.attrs['data-route'] === 'products');
+    assert.match(prod.attrs.class, /is-active/, 'Products is highlighted after the drill-down (§5)');
+    // QC Hold / Damaged point at the QC screen, which this role cannot open → not links.
+    const qc = find(dom.getElementById('wmsMain'), (n) => n.attrs && /wms-bucket-card/.test(n.attrs.class || '') && n.attrs['data-nav'] === 'qc');
+    assert.equal(qc, null, 'a bucket whose destination the role cannot open is not a link (§17)');
 });
 
 test('products screen uses cursor pagination (appends, never OFFSET) and a Load more control (§I.11)', async () => {

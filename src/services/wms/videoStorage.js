@@ -213,6 +213,13 @@ function acceptPart({ sha256, sizeBytes, backend = currentBackend() } = {}) {
  * contacts R2 — the browser did the uploads; this validates the bookkeeping.
  */
 function completeUpload({ backend = currentBackend(), parts = [] } = {}) {
+    // §7 audit finding 4 (storage layer): an empty manifest is never a completed
+    // upload. Without this an empty list slips past the contiguity loop (nothing to
+    // check) and the ETag check (some() over [] is false), sealing a zero-part video
+    // as 'Completed' — evidence that proves nothing. Reject it here.
+    if (!Array.isArray(parts) || parts.length === 0) {
+        throw createWmsError('WMS_VIDEO_EMPTY_MANIFEST', 'Cannot complete a video with no uploaded parts.', 422);
+    }
     const nums = parts.map((p) => Number(p.partNo)).sort((a, b) => a - b);
     for (let i = 0; i < nums.length; i++) {
         if (nums[i] !== i + 1) {

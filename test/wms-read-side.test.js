@@ -50,7 +50,13 @@ function standardHandlers() {
         { match: /type = 'PACK_COMPLETE'/, rows: [{ n: 7 }] },
         { match: /wms_adjustments WHERE state = 'Pending'/, rows: [{ n: 3 }] },
         { match: /wms_adjustments WHERE created_at::date/, rows: [{ n: 5 }] },
-        { match: /COUNT\(DISTINCT order_id\)/, rows: [{ n: 11 }] }
+        { match: /COUNT\(DISTINCT order_id\)/, rows: [{ n: 11 }] },
+        // Phase 5/6 sources are live now — each answers with a real figure.
+        { match: /wms_sku_planning p/, rows: [{ value: '48000', priced: 2 }] },
+        { match: /wms_purchase_order_lines l/, rows: [{ n: 12 }] },
+        { match: /wms_pack_sessions WHERE status/, rows: [{ n: 2 }] },
+        { match: /wms_pack_scans WHERE result/, rows: [{ n: 3 }] },
+        { match: /wms_exceptions WHERE status = 'Open'/, rows: [{ n: 5 }] }
     ];
 }
 
@@ -86,16 +92,29 @@ test('stocked-out and low-stock counts agree with the per-SKU available figures'
     assert.ok(low.includes('b-l') && low.includes('c-s'), 'the worst-off SKUs surface in the panel');
 });
 
-test('tiles with no Phase 4 data source are unavailable, never a fabricated zero (§H)', async () => {
+test('Phase 5/6 tiles now read real sources; only short orders stays honestly unavailable (§H)', async () => {
     const snap = await readSide.dashboardSnapshot(fakePool(standardHandlers()), { reconcile: FAKE_RECONCILE });
-    for (const key of ['inventoryValueAtCost', 'pendingInward']) {
-        assert.equal(snap.position[key].unavailable, true, key + ' must read unavailable');
-        assert.equal(snap.position[key].value, null, 'no invented number');
-        assert.ok(snap.position[key].note, 'with an explanation');
-    }
-    for (const key of ['packingNow', 'wrongScansToday', 'openExceptions', 'shortOrders']) {
-        assert.equal(snap.flow[key].unavailable, true, key + ' is a Phase 5 source');
-    }
+    // Pending inward, packing now, wrong scans and open exceptions are now real numbers.
+    assert.equal(snap.position.pendingInward.unavailable, false, 'open-PO pipeline is built (§11)');
+    assert.equal(snap.position.pendingInward.value, 12);
+    assert.equal(snap.flow.packingNow.value, 2, 'live pack sessions are counted');
+    assert.equal(snap.flow.wrongScansToday.value, 3, 'non-Correct scans today are counted');
+    assert.equal(snap.flow.openExceptions.value, 5, 'the exception queue is built (§12)');
+    // Inventory value reads wms_sku_planning.cost once a stocked SKU carries one.
+    assert.equal(snap.position.inventoryValueAtCost.unavailable, false, 'a per-unit cost exists in the fixture');
+    assert.equal(snap.position.inventoryValueAtCost.value, 48000);
+    // Short orders remains honest: nothing produces a "Short" status yet.
+    assert.equal(snap.flow.shortOrders.unavailable, true);
+    assert.equal(snap.flow.shortOrders.value, null, 'no invented number');
+    assert.ok(snap.flow.shortOrders.note, 'with an explanation');
+});
+
+test('inventory value at cost stays unavailable (never ₹0) while no stocked SKU has a cost (§H)', async () => {
+    const handlers = standardHandlers().map((h) => (/wms_sku_planning p/.test(h.match)
+        ? { match: h.match, rows: [{ value: '0', priced: 0 }] } : h));
+    const snap = await readSide.dashboardSnapshot(fakePool(handlers), { reconcile: FAKE_RECONCILE });
+    assert.equal(snap.position.inventoryValueAtCost.unavailable, true);
+    assert.equal(snap.position.inventoryValueAtCost.value, null, 'a missing cost is not shown as worthless stock');
 });
 
 test('flow tiles read the movement/adjustment/reservation tables for real', async () => {
@@ -226,10 +245,20 @@ test('live: dashboardSnapshot runs its SQL on a real schema and reconciles', { s
         assert.equal(snap.position[key].unavailable, false, key + ' has a real source');
         assert.ok(Number.isFinite(snap.position[key].value), key + ' is a number, not null');
     }
-    // The genuinely source-less tiles are unavailable even against the real DB.
-    assert.equal(snap.position.inventoryValueAtCost.unavailable, true);
-    assert.equal(snap.position.pendingInward.unavailable, true);
-    assert.equal(snap.flow.packingNow.unavailable, true);
+    // The Phase 5/6 subsystem tables exist, so these tiles are real numbers on a
+    // live schema (0 when nothing is pending), never unavailable.
+    assert.equal(snap.position.pendingInward.unavailable, false);
+    assert.ok(Number.isFinite(snap.position.pendingInward.value), 'pending inward is a real count');
+    assert.equal(snap.flow.packingNow.unavailable, false);
+    assert.ok(Number.isFinite(snap.flow.packingNow.value));
+    assert.equal(snap.flow.openExceptions.unavailable, false);
+    assert.ok(Number.isFinite(snap.flow.openExceptions.value));
+    assert.equal(snap.flow.shortOrders.unavailable, true, 'no producer assigns a Short status (§H)');
+    // Inventory value legitimately stays unavailable until a stocked SKU carries a
+    // planning cost; when one does, it is a real number. Both are honest.
+    if (!snap.position.inventoryValueAtCost.unavailable) {
+        assert.ok(Number.isFinite(snap.position.inventoryValueAtCost.value));
+    }
     // reconcile() ran for real.
     assert.equal(snap.panels.ledgerCheck.available, true);
     assert.ok(Number.isFinite(snap.panels.ledgerCheck.movements));
