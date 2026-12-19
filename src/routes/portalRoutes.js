@@ -56,61 +56,10 @@ async function verifyPortalToken(req, res, next) {
     }
 }
 
-// Cache Intl.DateTimeFormat per timezone — each instance allocates native ICU memory
-// outside the V8 heap, so re-creating them on every check bloats RSS
-const timeFormatterCache = new Map();
-function getTimeFormatter(timezone) {
-    let fmt = timeFormatterCache.get(timezone);
-    if (!fmt) {
-        fmt = new Intl.DateTimeFormat('en-US', { timeZone: timezone, hour12: false, hour: '2-digit', minute: '2-digit' });
-        timeFormatterCache.set(timezone, fmt);
-    }
-    return fmt;
-}
-
-// Helper to check if a ticket's created time falls within portal time range
-function isTicketInTimeRange(ticket, config) {
-    if (!config || !config.time_start || !config.time_end) return true;
-
-    const createdAt = new Date(ticket.created_at);
-    const timezone = config.timezone || 'Asia/Kolkata';
-
-    // Convert to target timezone using the cached formatter
-    const timeStr = getTimeFormatter(timezone).format(createdAt);
-    const [hour, minute] = timeStr.split(':').map(Number);
-    const ticketMinutes = hour * 60 + minute;
-
-    const [startHour, startMin] = config.time_start.split(':').map(Number);
-    const [endHour, endMin] = config.time_end.split(':').map(Number);
-    const startMinutes = startHour * 60 + startMin;
-    const endMinutes = endHour * 60 + endMin;
-
-    if (startMinutes <= endMinutes) {
-        // Normal range (e.g., 06:00 to 18:00)
-        return ticketMinutes >= startMinutes && ticketMinutes < endMinutes;
-    } else {
-        // Overnight range (e.g., 18:00 to 06:00)
-        return ticketMinutes >= startMinutes || ticketMinutes < endMinutes;
-    }
-}
-
-// Build a Postgres WHERE fragment matching tickets whose created_at (stored as UTC) falls
-// within the portal's IST time-of-day window. Returns null when the config has no range.
-// Bounds are validated integers and the timezone is whitelisted, so inlining is injection-safe.
-function timeRangeSqlClause(config, col = 'created_at') {
-    if (!config || !config.time_start || !config.time_end) return null;
-    const tz = /^[A-Za-z0-9_+\-/]+$/.test(config.timezone || '') ? config.timezone : 'Asia/Kolkata';
-    const [sh, sm] = String(config.time_start).split(':').map(Number);
-    const [eh, em] = String(config.time_end).split(':').map(Number);
-    if ([sh, sm, eh, em].some(n => !Number.isFinite(n))) return null;
-    const start = sh * 60 + sm;
-    const end = eh * 60 + em;
-    const local = `(${col} AT TIME ZONE 'UTC' AT TIME ZONE '${tz}')`;
-    const mins = `(EXTRACT(HOUR FROM ${local}) * 60 + EXTRACT(MINUTE FROM ${local}))`;
-    return start <= end
-        ? `${mins} >= ${start} AND ${mins} < ${end}`
-        : `(${mins} >= ${start} OR ${mins} < ${end})`;
-}
+// Portal tickets are strictly scoped to portal_id; time_based shift-window
+// logic was removed so no unassigned tickets leak into a team member's view.
+// adminRoutes.js carries its own timeRangeSqlClause / isTicketInTimeRangeForAdmin
+// copies for the admin-side portal assignment engine, which is unaffected.
 
 // Every ticket column the portal consumes: the sidebar card in
 // public/portal/support/js/main.js reads id / ticket_number / customer_phone /
@@ -145,43 +94,12 @@ async function getPortalTickets(portalId, portalType, portalConfig, status, chan
             filterParams.push(channel, channel);
         }
 
-        const rangeClause = portalType === 'time_based'
-            ? timeRangeSqlClause(portalConfig
-                ? (typeof portalConfig === 'string' ? JSON.parse(portalConfig) : portalConfig)
-                : {})
-            : null;
-
-        if (!rangeClause) {
-            // Manual/auto portals only ever see their own tickets, so the
-            // "assigned first, then newest" ordering collapses to newest-first
-            // and idx_support_tickets_portal_created serves it without a sort.
-            return await dbAdapter.query(
-                `SELECT ${PORTAL_TICKET_COLUMNS} FROM support_tickets
-                 WHERE portal_id = ?${filterSql}
-                 ORDER BY created_at DESC LIMIT 200`,
-                [portalId, ...filterParams]
-            );
-        }
-
-        // Time-based portals see their assigned tickets PLUS unassigned ones
-        // created inside their shift window, assigned-first. Written as one OR'd
-        // predicate that ordering cannot come from an index, so Postgres fetched
-        // and top-N sorted every match (measured: 6367 rows, 434kB sort, 52ms).
-        // Splitting the branches lets each one stop at 200 rows through its own
-        // index; the outer pass then only re-orders <=400 slim rows (19ms) and
-        // reproduces the old order exactly, since the global top-200 under
-        // (assigned?, created_at DESC) must lie inside the two branch top-200s.
-        const branch = (where, grp) => `(SELECT ${PORTAL_TICKET_COLUMNS}, ${grp} AS __portal_group
-            FROM support_tickets WHERE ${where}${filterSql}
-            ORDER BY created_at DESC LIMIT 200)`;
-
+        // Strict portal_id filter: every portal type sees only its own tickets.
         return await dbAdapter.query(
-            `SELECT ${PORTAL_TICKET_COLUMNS} FROM (
-                ${branch('portal_id = ?', 0)}
-                UNION ALL
-                ${branch(`portal_id IS NULL AND (${rangeClause})`, 1)}
-            ) u ORDER BY __portal_group, created_at DESC LIMIT 200`,
-            [portalId, ...filterParams, ...filterParams]
+            `SELECT ${PORTAL_TICKET_COLUMNS} FROM support_tickets
+             WHERE portal_id = ?${filterSql}
+             ORDER BY created_at DESC LIMIT 200`,
+            [portalId, ...filterParams]
         );
     }, 30000); // 30 second TTL
 }
@@ -211,33 +129,14 @@ async function verifyPhoneInPortal(phone, portal) {
     });
 }
 
-// Ticket ownership rule, shared by every per-ticket route below. A ticket is in
-// the portal when portal_id matches; a time_based portal additionally sees
-// unassigned tickets created inside its shift window. Returns the row or null.
-// (Extracted from the identical blocks that PUT /tickets/:id and
-// PATCH /tickets/:id/mark-read each carried.)
+// Ticket ownership rule, shared by every per-ticket route below. A ticket is
+// visible to the portal only when portal_id matches. Returns the row or null.
 async function ticketInPortalOr403(portal, id) {
-    let ticketQuery = 'SELECT * FROM support_tickets WHERE id = ?';
-    const ticketParams = [id];
-
-    if (portal.type !== 'time_based') {
-        ticketQuery += ' AND portal_id = ?';
-        ticketParams.push(portal.id);
-    }
-
-    const tickets = await dbAdapter.query(ticketQuery, ticketParams);
-    if (!tickets || tickets.length === 0) return null;
-
-    const t = tickets[0];
-    if (portal.type === 'time_based') {
-        if (t.portal_id) {
-            if (String(t.portal_id) !== String(portal.id)) return null;
-        } else {
-            const config = portal.config ? JSON.parse(portal.config) : {};
-            if (!isTicketInTimeRange(t, config)) return null;
-        }
-    }
-    return t;
+    const tickets = await dbAdapter.query(
+        'SELECT * FROM support_tickets WHERE id = ? AND portal_id = ?',
+        [id, portal.id]
+    );
+    return (tickets && tickets[0]) || null;
 }
 
 // Portal authentication
