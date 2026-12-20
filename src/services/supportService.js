@@ -342,7 +342,7 @@ function econOf(ticket, order, costCfg) {
 
 // ---------- SLA ----------
 function slaOf(ticket, slaCfg) {
-    if (ticket.status !== 'open') return null;
+    if (ticket.status !== 'open' && ticket.status !== 'follow_up') return null;
     const high = ticket.priority === 'high';
     const hours = high ? (slaCfg?.high_hours ?? 4) : (slaCfg?.normal_hours ?? 12);
     const base = ticket.last_customer_at || ticket.created_at;
@@ -1237,7 +1237,8 @@ async function deskStatsAgg(slaCfg = {}, channel = 'website', requestPairs = [])
         `SELECT
             COUNT(*) FILTER (WHERE status = 'open')::int AS open,
             COUNT(*) FILTER (WHERE status = 'awaiting')::int AS awaiting,
-            COUNT(*) FILTER (WHERE status = 'open'
+            COUNT(*) FILTER (WHERE status = 'follow_up')::int AS follow_up,
+            COUNT(*) FILTER (WHERE status IN ('open', 'follow_up')
                 AND COALESCE(last_customer_at, created_at)
                     + make_interval(hours => CASE WHEN priority = 'high' THEN ?::int ELSE ?::int END)
                     < now())::int AS sla,
@@ -1251,6 +1252,7 @@ async function deskStatsAgg(slaCfg = {}, channel = 'website', requestPairs = [])
     return {
         open: r.open || 0,
         awaiting: r.awaiting || 0,
+        followUp: r.follow_up || 0,
         sla: r.sla || 0,
         requests: Number(r.requests) || 0,
         closedToday: r.closed_today || 0,

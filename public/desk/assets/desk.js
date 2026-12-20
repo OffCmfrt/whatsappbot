@@ -359,6 +359,7 @@
     var s = S.stats || {};
     return '<div class="desk-kpi-pill"><span class="lbl">Open</span><span class="val">' + (s.open || 0) + '</span></div>'
       + '<div class="desk-kpi-pill"><span class="lbl">Awaiting</span><span class="val">' + (s.awaiting || 0) + '</span></div>'
+      + '<div class="desk-kpi-pill"><span class="lbl">Follow-up</span><span class="val">' + (s.followUp || 0) + '</span></div>'
       + '<div class="desk-kpi-pill' + (s.sla > 0 ? ' bad' : '') + '"><span class="lbl">Past SLA</span><span class="val">' + (s.sla || 0) + '</span></div>'
       + '<div class="desk-kpi-pill"><span class="lbl">To approve</span><span class="val">' + (s.requests || 0) + '</span></div>'
       + '<div class="desk-kpi-pill"><span class="lbl">Closed today</span><span class="val">' + (s.closedToday || 0) + '</span></div>'
@@ -369,10 +370,10 @@
   // ---------- queue ----------
   function queueHtml() {
     var f = S.filters;
-    var counts = { open: S.stats ? S.stats.open : 0, awaiting: S.stats ? S.stats.awaiting : 0, closed: '' };
+    var counts = { open: S.stats ? S.stats.open : 0, awaiting: S.stats ? S.stats.awaiting : 0, followUp: S.stats ? S.stats.followUp : 0, closed: '' };
     var html = '<div class="desk-queue-head">'
       + '<div class="desk-tabs">'
-      +   qTab('open', 'Open', counts.open) + qTab('awaiting', 'Awaiting', counts.awaiting) + qTab('closed', 'Closed', '\u221E')
+      +   qTab('open', 'Open', counts.open) + qTab('awaiting', 'Awaiting', counts.awaiting) + qTab('follow_up', 'Follow-up', counts.followUp) + qTab('closed', 'Closed', '\u221E')
       + '</div>'
       + '<input class="desk-search" placeholder="Search ticket, order, name, phone\u2026" value="' + esc(f.q) + '" '
       +   'onkeydown="if(event.key===\'Escape\')this.blur()" onchange="DESK.setFilter(\'q\',this.value)">'

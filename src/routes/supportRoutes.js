@@ -326,7 +326,7 @@ router.post('/tickets/:id/messages', verifyCustomerPhone, requireFullAccess, asy
         thread.push(entry);
         const updated = await Support.updateTicket(t.id, {
             thread,
-            status: t.status === 'awaiting' ? 'open' : t.status,
+            status: t.status === 'awaiting' ? 'follow_up' : t.status,
             has_images: mediaIds.length ? true : t.has_images,
             last_customer_at: new Date().toISOString(),
             updated_at: new Date().toISOString()
@@ -383,7 +383,7 @@ router.post('/tickets/:id/reopen', verifyCustomerPhone, requireFullAccess, async
         const text = String((req.body && req.body.text) || '').trim().slice(0, 5000);
         if (text) thread.push({ role: 'customer', text, at: Date.now() + 1 });
         const updated = await Support.updateTicket(t.id, {
-            status: 'open', reopen_count: (t.reopen_count || 0) + 1, thread,
+            status: 'follow_up', reopen_count: (t.reopen_count || 0) + 1, thread,
             last_customer_at: new Date().toISOString(), updated_at: new Date().toISOString()
         });
         res.json({ ticket: publicTicket(updated) });
