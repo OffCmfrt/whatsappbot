@@ -314,6 +314,81 @@ function updateFollowUpBadge() {
     }
 }
 
+// ── Desk-style KPI strip + status-tab counters ─────────────────
+// Derived purely client-side from allTickets so the strip stays in sync
+// with the 15s poll without an extra backend call. Awaiting here mirrors
+// the desk definition: an agent replied and no customer message came after.
+function deriveCounts() {
+    const c = { all: allTickets.length, open: 0, awaiting: 0, followUp: 0, resolved: 0, unread: 0 };
+    for (const t of allTickets) {
+        const st = t.status;
+        if (st === 'open') c.open++;
+        else if (st === 'awaiting') c.awaiting++;
+        else if (st === 'follow_up') c.followUp++;
+        else if (st === 'resolved' || st === 'closed') c.resolved++;
+        if (!t.is_read) c.unread++;
+    }
+    return c;
+}
+
+function renderKpis() {
+    const strip = document.getElementById('DeskKpiStrip');
+    const c = deriveCounts();
+    // Keep the queue tabs in step with the same counts.
+    const setTab = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    setTab('StatAll', c.all);
+    setTab('StatOpen', c.open);
+    setTab('StatAwaiting', c.awaiting);
+    setTab('StatFollowUp', c.followUp);
+    setTab('StatResolved', c.resolved);
+    if (!strip) return;
+    const pill = (lbl, val, cls) =>
+        `<span class="desk-kpi-pill${cls ? ' ' + cls : ''}"><span class="lbl">${lbl}</span><span class="val">${val}</span></span>`;
+    strip.innerHTML =
+        pill('Open', c.open) +
+        pill('Awaiting', c.awaiting) +
+        pill('Follow-Up', c.followUp, c.followUp > 0 ? 'bad' : '') +
+        pill('Unread', c.unread, c.unread > 0 ? 'bad' : '') +
+        pill('Resolved', c.resolved);
+}
+
+// ── Status tabs (desk-style queue filter) ──────────────────────
+function setStatusTab(status) {
+    const tabs = document.querySelectorAll('#StatusTabs .desk-tab');
+    tabs.forEach(t => t.classList.toggle('active', (t.dataset.status || '') === (status || '')));
+    const sel = document.getElementById('statusFilter');
+    if (sel) sel.value = status || '';
+    filterTickets();
+}
+
+// ── Rail collapse state (shared S object, reset per ticket) ───
+// Mirrors the desk's #DeskContextCol pattern: one flag per card, all reset
+// inside loadDetail/focusTab so state can't leak across tickets.
+const S = {
+    customerExpanded: true,   // opens expanded by default
+    ordersExpanded: false,
+    returnsExpanded: false
+};
+function resetRailState() {
+    S.customerExpanded = true;
+    S.ordersExpanded = false;
+    S.returnsExpanded = false;
+}
+function toggleCollapsible(flagKey, cardId) {
+    S[flagKey] = !S[flagKey];
+    const card = document.getElementById(cardId);
+    if (!card) return;
+    card.classList.toggle('is-expanded', S[flagKey]);
+    card.classList.toggle('is-collapsed', !S[flagKey]);
+    const body = card.querySelector('.desk-card-body');
+    if (body) body.style.display = S[flagKey] ? '' : 'none';
+    const hint = card.querySelector('.desk-collapse-hint');
+    if (hint) hint.textContent = S[flagKey] ? 'Click to collapse' : 'Click to expand';
+}
+
+// ── Follow-up filter is a legacy alias for the Follow-Up tab ───
+// Kept so existing #followUpFilterBtn handler still works with the tabs.
+
 function getFilteredTickets() {
     const search = (document.getElementById('ticketSearch')?.value || '').toLowerCase();
     const statusFilter = document.getElementById('statusFilter')?.value || '';
@@ -343,6 +418,7 @@ function getFilteredTickets() {
 
 function filterTickets() {
     renderSidebarTickets(getFilteredTickets());
+    renderKpis();
 }
 
 function renderSidebarTickets(tickets) {
@@ -355,32 +431,36 @@ function renderSidebarTickets(tickets) {
     }
     list.style.display = 'block'; empty.style.display = 'none';
 
+    // Desk-shaped 3-line row: name + time / preview / ticket# + status + channel (+ FU chip).
+    // Every class name here is styled in css/style.css v=23.
     const html = tickets.map(t => {
         const isUnread = !t.is_read;
         const channel = t.channel || 'whatsapp';
-        const chClass = channel === 'instagram' ? 'ig' : channel === 'website' ? 'website' : 'wa';
-        const isActive = openChats.has(t.id) && t.id === activeChatId;
+        const chClass = channel === 'instagram' ? 'ch-ig' : channel === 'website' ? 'ch-web' : 'ch-wa';
+        const chText = channel === 'instagram' ? 'IG' : channel === 'website' ? 'Help' : 'WA';
+        const isSelected = openChats.has(String(t.id)) && String(t.id) === String(activeChatId);
         const dueChip = t.status === 'follow_up' ? followUpDueChip(t.follow_up_at) : null;
-        return `<div class="sidebar-ticket-card${isActive ? ' active' : ''}${isUnread ? ' unread' : ''}" data-ticket-id="${t.id}" data-phone="${escapeJs(t.customer_phone)}" data-name="${escapeJs(t.customer_name || 'Customer')}" data-status="${t.status}" data-channel="${channel}" data-followup="${escapeJs(t.follow_up_at || '')}">
-            <div class="stc-top">
-                <span class="stc-name">${isUnread ? '<span class="unread-dot-sm"></span>' : ''}${escapeHtml(t.customer_name || 'Customer')}</span>
-                <span class="stc-time">${formatDate(t.created_at)}</span>
+        const preview = truncate(t.message || '', 90);
+        return `<div class="desk-row${isSelected ? ' selected' : ''}${isUnread ? ' unread' : ''}" data-ticket-id="${t.id}" data-phone="${escapeJs(t.customer_phone)}" data-name="${escapeJs(t.customer_name || 'Customer')}" data-status="${t.status}" data-channel="${channel}" data-followup="${escapeJs(t.follow_up_at || '')}" data-ticket-num="${escapeJs(t.ticket_number || '')}">
+            <div class="desk-row-top">
+                <span class="desk-row-name">${escapeHtml(t.customer_name || 'Customer')}</span>
+                <span class="desk-row-time">${formatDate(t.created_at)}</span>
             </div>
-            <div class="stc-mid">
-                <span class="stc-ticket-num">${escapeHtml(t.ticket_number || 'N/A')}</span>
-                <span class="stc-status ${t.status}">${statusLabel(t.status)}</span>
-                <span class="stc-channel ${chClass}">${channelIconSvg(channel, 12)}</span>
+            <div class="desk-row-preview">${escapeHtml(preview)}</div>
+            <div class="desk-row-meta">
+                <span class="desk-row-num">${escapeHtml(t.ticket_number || 'N/A')}</span>
+                <span class="desk-pill ${t.status}"><span class="desk-status-dot"></span>${statusLabel(t.status)}</span>
+                <span class="ch-badge ${chClass}">${chText}</span>
+                ${dueChip ? `<span class="fu-chip${dueChip.overdue ? ' overdue' : ''}">${dueChip.icon}<span>${escapeHtml(dueChip.label)}</span></span>` : ''}
             </div>
-            <div class="stc-message">${escapeHtml(truncate(t.message, 60))}</div>
-            ${dueChip ? `<div class="stc-followup${dueChip.overdue ? ' overdue' : ''}">${dueChip.icon}<span>${escapeHtml(dueChip.label)}</span></div>` : ''}
         </div>`;
     }).join('');
 
     if (list.innerHTML !== html) list.innerHTML = html;
 
-    list.querySelectorAll('.sidebar-ticket-card').forEach(card => {
-        card.addEventListener('click', () => {
-            openChat(card.dataset.ticketId, card.dataset.phone, card.dataset.name, card.dataset.status, card.dataset.channel || 'whatsapp', card.dataset.followup || '');
+    list.querySelectorAll('.desk-row').forEach(row => {
+        row.addEventListener('click', () => {
+            openChat(row.dataset.ticketId, row.dataset.phone, row.dataset.name, row.dataset.status, row.dataset.channel || 'whatsapp', row.dataset.followup || '');
         });
     });
 }
@@ -436,22 +516,37 @@ function focusTab(ticketId) {
 
     // Update UI
     const t = chat.ticket;
+    const listed = allTickets.find(x => String(x.id) === ticketId);
     document.getElementById('chatEmptyState').style.display = 'none';
-    document.getElementById('chatActiveContent').style.display = 'flex';
-    document.getElementById('chatCustomerName').textContent = t.name;
-    const phoneDisplay = document.getElementById('chatCustomerPhone');
-    const chIcon = channelIconSvg(t.channel, 13);
-    const chLbl = channelLabel(t.channel);
-    const chBadge = t.channel === 'instagram' ? 'instagram' : t.channel === 'website' ? 'website' : 'whatsapp';
-    phoneDisplay.innerHTML = `${escapeHtml(t.phone)} <span class="chat-channel-badge ${chBadge}">${chIcon} ${escapeHtml(chLbl)}</span>`;
+    const content = document.getElementById('chatActiveContent');
+    // The rail is a grid when a ticket is open and hidden when the empty state shows.
+    // Setting display to '' lets .desk-workspace-split's CSS take over.
+    if (content) content.style.display = '';
+
+    // Ticket head (ink bar): number, customer, phone, channel, follow-up chip.
+    const headNum = document.getElementById('chatTicketNumber');
+    if (headNum) {
+        const num = (t.request && t.request.ticket_number) || (listed && listed.ticket_number) || t.ticket_number || ('#' + ticketId);
+        headNum.textContent = String(num).charAt(0) === '#' ? String(num) : '#' + String(num);
+    }
+    const nameEl = document.getElementById('chatCustomerName');
+    if (nameEl) nameEl.textContent = t.name;
+    const phoneEl = document.getElementById('chatCustomerPhone');
+    if (phoneEl) phoneEl.textContent = t.phone;
+    const chBadge = document.getElementById('chatChannelBadge');
+    if (chBadge) {
+        const cls = t.channel === 'instagram' ? 'instagram' : t.channel === 'website' ? 'website' : 'whatsapp';
+        chBadge.className = 'chat-channel-badge ' + cls;
+        chBadge.innerHTML = `${channelIconSvg(t.channel, 12)} ${escapeHtml(channelLabel(t.channel) || 'Channel')}`;
+    }
     // Resolve + Follow-Up buttons (hidden once resolved — nothing left to do)
-    const isResolved = t.status === 'resolved';
+    const isResolved = t.status === 'resolved' || t.status === 'closed';
     const resolveBtn = document.getElementById('resolveChatBtn');
     if (resolveBtn) resolveBtn.style.display = isResolved ? 'none' : 'inline-flex';
     const followUpBtn = document.getElementById('followUpChatBtn');
     if (followUpBtn) followUpBtn.style.display = isResolved ? 'none' : 'inline-flex';
 
-    // Scheduled follow-up badge in the chat header
+    // Scheduled follow-up badge in the ticket head
     const fuBadge = document.getElementById('chatFollowUpBadge');
     if (fuBadge) {
         if (t.status === 'follow_up') {
@@ -481,6 +576,10 @@ function focusTab(ticketId) {
     }
     renderTabs();
     renderSidebarTickets(getFilteredTickets());
+    // Reset rail collapse state so a card left open on the previous ticket
+    // doesn't leak into this one, then refresh the rail if it's already open.
+    if (typeof resetRailState === 'function') resetRailState();
+    if (detailsPanelOpen) { loadCustomerDetails(t.phone); }
     // Re-inject AI suggest button
     setTimeout(() => injectAiSuggestButton(), 50);
 }
@@ -537,21 +636,8 @@ function renderTabs() {
     });
 }
 
-function getFilteredTickets() {
-    const search = (document.getElementById('ticketSearch')?.value || '').toLowerCase();
-    const statusFilter = document.getElementById('statusFilter')?.value || '';
-    const unreadOnly = document.getElementById('unreadFilterBtn')?.classList.contains('active') || false;
-    let filtered = allTickets;
-    if (unreadOnly) filtered = filtered.filter(t => !t.is_read);
-    if (statusFilter) filtered = filtered.filter(t => t.status === statusFilter);
-    if (search) filtered = filtered.filter(t =>
-        (t.ticket_number || '').toLowerCase().includes(search) ||
-        (t.customer_name || '').toLowerCase().includes(search) ||
-        (t.customer_phone || '').toLowerCase().includes(search) ||
-        (t.message || '').toLowerCase().includes(search)
-    );
-    return filtered;
-}
+// (duplicate getFilteredTickets removed — the single definition above handles
+// search + status tabs + follow-up pill + unread pill in one pass.)
 
 // ══════════════════════════════════════════════════════════
 // CHAT MESSAGES
@@ -1250,103 +1336,108 @@ function renderDetailsPanel(data) {
     if (!body) return;
     const { customer, orders, returns, returnsConnected } = data;
 
+    // Three collapsible rail cards, desk-style:
+    //   · Customer Info       (expanded by default)
+    //   · Order History       (collapsed)
+    //   · Returns / Exchanges (collapsed)
+    // Each head carries .desk-collapsible-bar and calls toggleCollapsible()
+    // so the shared S object drives is-expanded / is-collapsed on the card.
+    const chevron = '<svg class="desk-card-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>';
+    const custCount = customer?.totalOrders || 0;
+    const retCount = (returns || []).length;
+
     let html = '';
 
-    // ── Customer Info Section ──
-    html += `<div class="detail-section">
-        <div class="detail-section-header expanded" data-section="customer">
-            <h4>Customer Info</h4>
-            <svg class="section-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+    // ── Card 1: Customer Info ──
+    html += `<div class="desk-card rail-customer${S.customerExpanded ? ' is-expanded' : ' is-collapsed'}" id="RailCustomerCard">
+        <div class="desk-collapsible-bar" role="button" tabindex="0" onclick="toggleCollapsible('customerExpanded','RailCustomerCard')">
+            <span class="desk-card-title">Customer Info<span class="desk-collapse-hint">${S.customerExpanded ? 'Click to collapse' : 'Click to expand'}</span></span>
+            ${chevron}
         </div>
-        <div class="detail-section-body">
-            <div class="customer-info-grid">
-                ${customer.name ? `<div class="ci-row"><div class="ci-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></div><div><div class="ci-label">Name</div><div class="ci-value">${escapeHtml(customer.name)}</div></div></div>` : ''}
-                <div class="ci-row"><div class="ci-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg></div><div><div class="ci-label">Phone</div><div class="ci-value">${escapeHtml(customer.phone)}</div></div></div>
-                ${customer.email ? `<div class="ci-row"><div class="ci-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg></div><div><div class="ci-label">Email</div><div class="ci-value">${escapeHtml(customer.email)}</div></div></div>` : ''}
-                ${customer.city ? `<div class="ci-row"><div class="ci-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg></div><div><div class="ci-label">Location</div><div class="ci-value">${escapeHtml(customer.city)}${customer.province ? ', ' + escapeHtml(customer.province) : ''}</div></div></div>` : ''}
-            </div>
-            <div class="ci-stats" style="margin-top:12px;">
-                <div class="ci-stat"><div class="ci-stat-value">${customer.totalOrders || 0}</div><div class="ci-stat-label">Orders</div></div>
-                <div class="ci-stat"><div class="ci-stat-value">${returns?.length || 0}</div><div class="ci-stat-label">Returns</div></div>
+        <div class="desk-card-body"${S.customerExpanded ? '' : ' style="display:none"'}>
+            ${customer.name ? `<div class="rr-row"><span class="rr-k">Name</span><span class="rr-v">${escapeHtml(customer.name)}</span></div>` : ''}
+            <div class="rr-row"><span class="rr-k">Phone</span><span class="rr-v">${escapeHtml(customer.phone || '')}</span></div>
+            ${customer.email ? `<div class="rr-row"><span class="rr-k">Email</span><span class="rr-v">${escapeHtml(customer.email)}</span></div>` : ''}
+            ${customer.city ? `<div class="rr-row"><span class="rr-k">Location</span><span class="rr-v">${escapeHtml(customer.city)}${customer.province ? ', ' + escapeHtml(customer.province) : ''}</span></div>` : ''}
+            <div class="rr-stats">
+                <div class="rr-stat"><div class="rr-stat-num">${custCount}</div><div class="rr-stat-label">Orders</div></div>
+                <div class="rr-stat"><div class="rr-stat-num">${retCount}</div><div class="rr-stat-label">Returns</div></div>
             </div>
         </div>
     </div>`;
 
-    // ── Orders Section ──
-    html += `<div class="detail-section">
-        <div class="detail-section-header expanded" data-section="orders">
-            <h4>Orders (${(orders || []).length})</h4>
-            <svg class="section-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+    // ── Card 2: Order History ──
+    const ordersCount = (orders || []).length;
+    html += `<div class="desk-card rail-orders${S.ordersExpanded ? ' is-expanded' : ' is-collapsed'}" id="RailOrdersCard">
+        <div class="desk-collapsible-bar" role="button" tabindex="0" onclick="toggleCollapsible('ordersExpanded','RailOrdersCard')">
+            <span class="desk-card-title">Order History · ${ordersCount}<span class="desk-collapse-hint">${S.ordersExpanded ? 'Click to collapse' : 'Click to expand'}</span></span>
+            ${chevron}
         </div>
-        <div class="detail-section-body">`;
-
-    if (!orders || orders.length === 0) {
-        html += '<div style="font-size:13px;color:var(--text-tertiary);padding:8px 0;">No orders found</div>';
+        <div class="desk-card-body"${S.ordersExpanded ? '' : ' style="display:none"'}>`;
+    if (ordersCount === 0) {
+        html += '<div class="rr-empty">No orders on file</div>';
     } else {
         orders.forEach((order, idx) => {
             const statusClass = (order.status || 'pending').toLowerCase().replace(/\s+/g, '_');
-            const collapsed = idx > 0 ? ' collapsed' : '';
-            // Build items list HTML
+            const open = idx === 0 ? ' is-open' : '';
             let itemsHtml = '';
             if (order.items && order.items.length) {
                 itemsHtml = order.items.map(item => {
                     const name = escapeHtml(item.name || item.title || 'Item');
                     const qty = item.quantity || item.qty || 1;
                     const price = item.price ? `₹${parseFloat(item.price).toFixed(2)}` : '';
-                    return `<div class="doc-row"><span class="doc-row-label">${name} ×${qty}</span><span class="doc-row-value">${price}</span></div>`;
+                    return `<div class="rr-order-row"><span class="k">${name} ×${qty}</span><span class="v">${price}</span></div>`;
                 }).join('');
             }
-            html += `<div class="detail-order-card">
-                <div class="doc-header" data-order-toggle>
-                    <span class="doc-order-id">${escapeHtml(order.order_id || 'N/A')}</span>
-                    <span class="doc-status ${statusClass}">${escapeHtml(order.status || 'unknown')}</span>
+            html += `<div class="rr-order-card${open}">
+                <div class="rr-order-head" data-order-toggle>
+                    <span class="rr-order-id">${escapeHtml(order.order_id || 'N/A')}</span>
+                    <span class="rr-order-status ${statusClass}">${escapeHtml(order.status || 'unknown')}</span>
                 </div>
-                <div class="doc-body${collapsed}">
-                    <div class="doc-row"><span class="doc-row-label">Date</span><span class="doc-row-value">${formatDate(order.created_at)}</span></div>
-                    ${order.total ? `<div class="doc-row"><span class="doc-row-label">Amount</span><span class="doc-row-value">₹${parseFloat(order.total).toFixed(2)}</span></div>` : ''}
-                    ${order.payment_method ? `<div class="doc-row"><span class="doc-row-label">Payment</span><span class="doc-row-value">${escapeHtml(order.payment_method)}</span></div>` : ''}
-                    ${order.delivery_type ? `<div class="doc-row"><span class="doc-row-label">Delivery</span><span class="doc-row-value">${escapeHtml(order.delivery_type)}</span></div>` : ''}
-                    ${order.product_name && !itemsHtml ? `<div class="doc-row"><span class="doc-row-label">Product</span><span class="doc-row-value">${escapeHtml(order.product_name)}</span></div>` : ''}
+                <div class="rr-order-body${idx === 0 ? '' : ' collapsed'}">
+                    <div class="rr-order-row"><span class="k">Date</span><span class="v">${formatDate(order.created_at)}</span></div>
+                    ${order.total ? `<div class="rr-order-row"><span class="k">Amount</span><span class="v">₹${parseFloat(order.total).toFixed(2)}</span></div>` : ''}
+                    ${order.payment_method ? `<div class="rr-order-row"><span class="k">Payment</span><span class="v">${escapeHtml(order.payment_method)}</span></div>` : ''}
+                    ${order.delivery_type ? `<div class="rr-order-row"><span class="k">Delivery</span><span class="v">${escapeHtml(order.delivery_type)}</span></div>` : ''}
+                    ${order.product_name && !itemsHtml ? `<div class="rr-order-row"><span class="k">Product</span><span class="v">${escapeHtml(order.product_name)}</span></div>` : ''}
                     ${itemsHtml}
-                    ${order.address ? `<div class="doc-row"><span class="doc-row-label">Address</span><span class="doc-row-value" style="font-size:11px;max-width:200px;text-align:right;">${escapeHtml(order.address)}</span></div>` : ''}
-                    ${order.awb ? `<div class="doc-row"><span class="doc-row-label">AWB</span><span class="doc-row-value">${escapeHtml(order.awb)}</span></div>` : ''}
-                    ${order.courier_name ? `<div class="doc-row"><span class="doc-row-label">Courier</span><span class="doc-row-value">${escapeHtml(order.courier_name)}</span></div>` : ''}
-                    ${order.tracking_url ? `<div class="doc-row"><span class="doc-row-label">Tracking</span><span class="doc-row-value"><a href="${escapeHtml(order.tracking_url)}" target="_blank" class="doc-tracking-link">Track →</a></span></div>` : ''}
+                    ${order.awb ? `<div class="rr-order-row"><span class="k">AWB</span><span class="v">${escapeHtml(order.awb)}</span></div>` : ''}
+                    ${order.courier_name ? `<div class="rr-order-row"><span class="k">Courier</span><span class="v">${escapeHtml(order.courier_name)}</span></div>` : ''}
+                    ${order.tracking_url ? `<div class="rr-order-row"><span class="k">Tracking</span><span class="v"><a href="${escapeHtml(order.tracking_url)}" target="_blank" rel="noopener">Track →</a></span></div>` : ''}
                 </div>
             </div>`;
         });
     }
     html += '</div></div>';
 
-    // ── Returns & Exchanges Section ──
-    html += `<div class="detail-section">
-        <div class="detail-section-header expanded" data-section="returns">
-            <h4>Returns & Exchanges (${(returns || []).length})</h4>
-            <svg class="section-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+    // ── Card 3: Returns & Exchanges ──
+    html += `<div class="desk-card rail-returns${S.returnsExpanded ? ' is-expanded' : ' is-collapsed'}" id="RailReturnsCard">
+        <div class="desk-collapsible-bar" role="button" tabindex="0" onclick="toggleCollapsible('returnsExpanded','RailReturnsCard')">
+            <span class="desk-card-title">Returns / Exchanges · ${retCount}<span class="desk-collapse-hint">${S.returnsExpanded ? 'Click to collapse' : 'Click to expand'}</span></span>
+            ${chevron}
         </div>
-        <div class="detail-section-body">`;
-
+        <div class="desk-card-body"${S.returnsExpanded ? '' : ' style="display:none"'}>`;
     if (!returnsConnected) {
-        html += '<div style="font-size:12px;color:var(--text-tertiary);padding:8px 0;">Returns server not connected</div>';
-    } else if (!returns || returns.length === 0) {
-        html += '<div style="font-size:13px;color:var(--text-tertiary);padding:8px 0;">No return/exchange requests</div>';
+        html += '<div class="rr-empty">Returns server not connected</div>';
+    } else if (retCount === 0) {
+        html += '<div class="rr-empty">No return / exchange requests</div>';
     } else {
         returns.forEach(r => {
             const typeClass = (r.type || 'return').toLowerCase();
             const requestId = r.request_id || r.requestId || '';
-            const returnsDashboardUrl = requestId 
+            const returnsDashboardUrl = requestId
                 ? `https://exchange-return-tracking.onrender.com/admin#requestId=${encodeURIComponent(requestId)}`
                 : 'https://exchange-return-tracking.onrender.com/admin';
-            html += `<div class="detail-return-card" data-returns-url="${escapeHtml(returnsDashboardUrl)}">
-                <div class="drc-top">
-                    <span class="drc-type ${typeClass}">${escapeHtml(r.type || 'return')}</span>
-                    <span class="drc-status">${escapeHtml(r.status || 'unknown')}</span>
+            html += `<div class="rr-return-card" data-returns-url="${escapeHtml(returnsDashboardUrl)}">
+                <div class="rr-return-top">
+                    <span class="rr-return-type ${typeClass}">${escapeHtml(r.type || 'return')}</span>
+                    <span class="rr-return-status">${escapeHtml(r.status || 'unknown')}</span>
                 </div>
-                <div class="drc-order">Order: ${escapeHtml(r.order_number || 'N/A')}</div>
-                <div class="drc-items">
-                    ${(r.items || []).map(item => `<div class="drc-item"><span class="drc-item-name">${escapeHtml(item.name || 'Item')}</span><span>×${item.quantity || 1}</span></div>`).join('')}
+                <div class="rr-return-order">Order ${escapeHtml(r.order_number || 'N/A')}</div>
+                <div class="rr-return-items">
+                    ${(r.items || []).map(item => `<div><span>${escapeHtml(item.name || 'Item')}</span><span>×${item.quantity || 1}</span></div>`).join('')}
                 </div>
-                ${r.created_at ? `<div class="drc-date">${formatDate(r.created_at)}</div>` : ''}
+                ${r.created_at ? `<div class="rr-return-date">${formatDate(r.created_at)}</div>` : ''}
             </div>`;
         });
     }
@@ -1354,24 +1445,16 @@ function renderDetailsPanel(data) {
 
     body.innerHTML = html;
 
-    // Attach accordion toggles
-    body.querySelectorAll('.detail-section-header').forEach(header => {
-        header.addEventListener('click', () => {
-            header.classList.toggle('expanded');
-            const bodyEl = header.nextElementSibling;
-            if (bodyEl) bodyEl.classList.toggle('collapsed');
-        });
-    });
-    // Attach order card toggles
-    body.querySelectorAll('[data-order-toggle]').forEach(header => {
-        header.addEventListener('click', () => {
-            const docBody = header.nextElementSibling;
+    // Order card toggles (per-order accordion inside the Orders card)
+    body.querySelectorAll('[data-order-toggle]').forEach(head => {
+        head.addEventListener('click', () => {
+            const docBody = head.nextElementSibling;
             if (docBody) docBody.classList.toggle('collapsed');
         });
     });
 
-    // Attach return/exchange card click to open returns dashboard
-    body.querySelectorAll('.detail-return-card').forEach(card => {
+    // Return/exchange card click opens the returns dashboard
+    body.querySelectorAll('.rr-return-card').forEach(card => {
         card.addEventListener('click', () => {
             const url = card.dataset.returnsUrl || 'https://exchange-return-tracking.onrender.com/admin';
             window.open(url, '_blank');
@@ -1504,14 +1587,19 @@ document.addEventListener('DOMContentLoaded', () => {
         filterTickets();
     });
 
-    // Channel toggles
-    document.querySelectorAll('.channel-toggle').forEach(btn => {
-        btn.addEventListener('click', () => {
-            document.querySelectorAll('.channel-toggle').forEach(b => b.classList.remove('active'));
-            btn.classList.add('active');
-            currentChannelFilter = btn.dataset.channel;
-            loadTickets();
-        });
+    // ── Desk-shaped queue controls ──
+    // Status tabs: 5 pills (All / Open / Awaiting / Follow-Up / Resolved) replace
+    // the old <select id="statusFilter">. We keep the hidden select as a shim so
+    // getFilteredTickets() can read the current value without a second source of
+    // truth. Same wiring as the desk's queue tabs.
+    document.querySelectorAll('#StatusTabs .desk-tab').forEach(btn => {
+        btn.addEventListener('click', () => setStatusTab(btn.dataset.status || ''));
+    });
+    // Channel dropdown replaces the old 4-button .channel-toggle group. Value
+    // feeds loadTickets() which sends ?channel= to /api/portal/:slug/tickets.
+    document.getElementById('channelFilter')?.addEventListener('change', (e) => {
+        currentChannelFilter = e.target.value || 'all';
+        loadTickets();
     });
 });
 

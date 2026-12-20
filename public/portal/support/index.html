@@ -6,170 +6,193 @@
     <title>OffComfrt - Support Portal</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="css/style.css?v=22">
+    <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="css/style.css?v=23">
 </head>
 <body>
-    <!-- Login Screen -->
+    <!-- Login Screen (desk-styled) -->
     <div id="loginScreen" class="login-screen">
         <div class="login-card">
             <div class="login-logo">
-                <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+                <span class="login-wordmark">OFFCOMFRT</span>
                 <h1>Support Portal</h1>
             </div>
-            <p class="login-subtitle">Enter your portal password to access assigned tickets</p>
+            <p class="login-subtitle">Enter your portal password to access assigned tickets.</p>
             <form id="loginForm">
                 <div class="form-group">
-                    <label>Password</label>
-                    <input type="password" id="portalPassword" placeholder="Enter password" required autofocus>
+                    <label for="portalPassword">Password</label>
+                    <input type="password" id="portalPassword" class="desk-input" placeholder="Portal password" required autofocus>
                 </div>
                 <div id="loginError" class="login-error"></div>
-                <button type="submit" class="btn btn-primary btn-block">Access Portal</button>
+                <button type="submit" class="desk-btn desk-btn-block">Access Portal</button>
             </form>
+            <p class="login-hint">Only tickets stamped with this portal are shown.</p>
         </div>
     </div>
 
-    <!-- Main App — Three-Pane Workspace -->
-    <div id="appScreen" class="app-screen" style="display: none;">
-        <!-- Left: Ticket Sidebar -->
-        <aside id="ticketSidebar" class="ticket-sidebar">
-            <div class="sidebar-header">
-                <div class="sidebar-logo">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-                    <span class="sidebar-title" id="portalNameDisplay">Support</span>
-                </div>
-                <div class="sidebar-header-actions">
-                    <span class="sidebar-ticket-count" id="headerTicketCount">0</span>
-                    <button class="sidebar-icon-btn" id="logoutBtn" title="Logout">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-                    </button>
-                </div>
+    <!-- Main App — Desk-shaped shell -->
+    <div id="appScreen" class="desk-shell" style="display: none;">
+        <!-- Ink topbar: brand + KPI strip + logout -->
+        <header class="desk-topbar">
+            <div class="desk-topbar-brand">
+                <span class="desk-wordmark">OFFCOMFRT</span>
+                <h1 id="portalNameDisplay">Support</h1>
+                <span class="desk-user-tag" title="Total tickets visible to this portal">
+                    <span id="headerTicketCount">0</span>
+                </span>
             </div>
-            <div class="sidebar-search">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-                <input type="text" id="ticketSearch" placeholder="Search tickets...">
+            <div class="desk-kpi-strip" id="DeskKpiStrip"></div>
+            <div class="desk-topbar-actions">
+                <button class="desk-btn-plain" id="logoutBtn" title="Logout">Logout</button>
             </div>
-            <div class="sidebar-filters">
-                <div class="channel-toggle-group">
-                    <button class="channel-toggle active" data-channel="all" title="All channels">All</button>
-                    <button class="channel-toggle" data-channel="whatsapp" title="WhatsApp">WA</button>
-                    <button class="channel-toggle" data-channel="instagram" title="Instagram">IG</button>
-                    <button class="channel-toggle" data-channel="website" title="Help & Tickets">HELP</button>
-                </div>
-                <div class="sidebar-filter-row">
-                    <select id="statusFilter">
+        </header>
+
+        <!-- Two-column main: queue + detail -->
+        <div class="desk-main">
+            <!-- Left: Queue -->
+            <aside class="desk-queue" id="ticketSidebar">
+                <div class="desk-queue-head">
+                    <div class="desk-tabs" id="StatusTabs">
+                        <button class="desk-tab active" data-status=""><span>All</span><b id="StatAll">0</b></button>
+                        <button class="desk-tab" data-status="open"><span>Open</span><b id="StatOpen">0</b></button>
+                        <button class="desk-tab" data-status="awaiting"><span>Awaiting</span><b id="StatAwaiting">0</b></button>
+                        <button class="desk-tab" data-status="follow_up"><span>Follow-Up</span><b id="StatFollowUp">0</b></button>
+                        <button class="desk-tab" data-status="resolved"><span>Resolved</span><b id="StatResolved">0</b></button>
+                    </div>
+                    <input type="text" id="ticketSearch" class="desk-search" placeholder="Search ticket, name, phone…" autocomplete="off">
+                    <div class="desk-filters">
+                        <select id="channelFilter" class="desk-select" title="Filter by channel">
+                            <option value="all">All channels</option>
+                            <option value="whatsapp">WhatsApp</option>
+                            <option value="instagram">Instagram</option>
+                            <option value="website">Help &amp; Tickets</option>
+                        </select>
+                        <button class="desk-fu-pill" id="followUpFilterBtn" title="Follow-Up only">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                            Follow-Up
+                            <span class="pill-count" id="followUpCount">0</span>
+                        </button>
+                        <button class="desk-fu-pill" id="unreadFilterBtn" title="Unread only">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+                            Unread
+                        </button>
+                        <button class="desk-fu-pill desk-fu-icon" id="refreshTicketsBtn" title="Refresh queue">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
+                        </button>
+                    </div>
+                    <!-- Legacy select kept for backward compat with any cached bundle -->
+                    <select id="statusFilter" hidden>
                         <option value="">All Status</option>
                         <option value="open">Open</option>
+                        <option value="awaiting">Awaiting</option>
                         <option value="follow_up">Follow-Up</option>
                         <option value="resolved">Resolved</option>
                     </select>
-                    <button class="filter-pill" id="followUpFilterBtn" title="Show Follow-Up tickets only">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-                        Follow-Up
-                        <span class="pill-count" id="followUpCount">0</span>
-                    </button>
-                    <button class="filter-pill" id="unreadFilterBtn" title="Unread only">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-                        Unread
-                    </button>
-                    <button class="filter-pill" id="refreshTicketsBtn" title="Refresh">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
-                    </button>
                 </div>
-            </div>
-            <div class="sidebar-tickets-scroll">
-                <div id="ticketsList" class="sidebar-tickets-list"></div>
-                <div id="ticketsEmpty" class="sidebar-empty" style="display: none;">
-                    <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-                    <div class="sidebar-empty-text">No tickets found</div>
+                <div class="desk-list" id="ticketsListWrap">
+                    <div id="ticketsList"></div>
+                    <div id="ticketsEmpty" class="desk-empty-list" style="display: none;">
+                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                        <div class="desk-empty-text">No tickets match this view</div>
+                    </div>
                 </div>
-            </div>
-        </aside>
+            </aside>
 
-        <!-- Center: Chat Workspace -->
-        <main id="chatWorkspace" class="chat-workspace">
-            <!-- Tab bar -->
-            <div id="chatTabs" class="chat-tabs-bar"></div>
-            <!-- Active chat area -->
-            <div id="chatArea" class="chat-area">
-                <!-- Empty state (shown when no chats open) -->
-                <div id="chatEmptyState" class="chat-empty-workspace">
-                    <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-                    <h3>Select a ticket to start chatting</h3>
-                    <p>Open multiple conversations at once — they appear as tabs above.</p>
-                </div>
-                <!-- Active chat content (hidden until a chat is opened) -->
-                <div id="chatActiveContent" class="chat-active-content" style="display: none;">
-                    <div class="chat-header-bar">
-                        <div class="chat-header-info">
-                            <div class="chat-avatar" id="chatAvatar">
-                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-                            </div>
-                            <div class="chat-header-details">
-                                <h4 id="chatCustomerName">Customer</h4>
-                                <span class="chat-phone" id="chatCustomerPhone">-</span>
-                                <span class="chat-followup-badge" id="chatFollowUpBadge" style="display:none;"></span>
-                            </div>
-                        </div>
-                        <div class="chat-header-actions">
-                            <button class="btn btn-secondary btn-sm" id="followUpChatBtn" title="Schedule a follow-up — further action needed">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-                                Follow-Up
-                            </button>
-                            <button class="btn btn-secondary btn-sm" id="resolveChatBtn" title="Mark resolved">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>
-                                Resolve
-                            </button>
-                            <button class="btn btn-secondary btn-sm" id="toggleDetailsBtn" title="Customer details">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-                                Details
-                            </button>
-                        </div>
-                    </div>
-                    <div class="chat-messages" id="chatMessages">
-                        <div class="chat-loading">
-                            <div class="spinner"></div>
-                            <span>Loading conversation...</span>
-                        </div>
-                    </div>
-                    <div class="chat-input-area">
-                        <input type="file" id="chatImageInput" accept="image/jpeg,image/png,image/webp,image/heic" multiple style="display:none">
-                        <button class="btn-attach" id="attachImageBtn" title="Attach up to 5 images">
-                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-                        </button>
-                        <textarea id="chatInput" placeholder="Type a message..." rows="1"></textarea>
-                        <button class="btn btn-chat" id="sendMessageBtn">
-                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-                        </button>
-                    </div>
-                    <div id="imagePreviewBar" class="image-preview-bar" style="display:none"></div>
-                </div>
-            </div>
-        </main>
+            <!-- Right: Detail -->
+            <main class="desk-detail" id="chatWorkspace">
+                <!-- Multi-tab strip (open chats) -->
+                <div id="chatTabs" class="desk-chat-tabs"></div>
 
-        <!-- Right: Customer Details Panel -->
-        <aside id="detailsPanel" class="details-panel">
-            <div class="details-panel-header">
-                <h3>Customer Details</h3>
-                <div class="details-panel-actions">
-                    <button class="sidebar-icon-btn" id="refreshDetailsBtn" title="Refresh">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
-                    </button>
-                    <button class="sidebar-icon-btn" id="closeDetailsBtn" title="Close panel">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                    </button>
+                <div id="chatArea" class="desk-detail-body">
+                    <!-- Empty state before a ticket is opened -->
+                    <div id="chatEmptyState" class="desk-empty-detail">
+                        <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                        <h3>Select a ticket to start working</h3>
+                        <p>Open multiple conversations — they appear as tabs above.</p>
+                    </div>
+
+                    <!-- Active chat: header + merged card + right rail -->
+                    <div id="chatActiveContent" class="desk-workspace-split" style="display: none;">
+                        <section class="desk-action-col">
+                            <!-- Ticket head (ink bar) -->
+                            <div class="desk-ticket-head" id="TicketHead">
+                                <div class="desk-head-left">
+                                    <span class="desk-ticket-tag">TICKET</span>
+                                    <h2 class="desk-head-num" id="chatTicketNumber">#—</h2>
+                                    <span class="chat-channel-badge" id="chatChannelBadge"></span>
+                                    <span class="chat-followup-badge" id="chatFollowUpBadge" style="display:none;"></span>
+                                </div>
+                                <div class="desk-head-customer">
+                                    <span class="desk-cust-name" id="chatCustomerName">Customer</span>
+                                    <span class="desk-cust-phone" id="chatCustomerPhone">-</span>
+                                </div>
+                                <div class="desk-head-actions">
+                                    <button class="desk-btn desk-btn-sm desk-btn-ghost" id="followUpChatBtn" title="Schedule follow-up">
+                                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                                        Follow-Up
+                                    </button>
+                                    <button class="desk-btn desk-btn-sm" id="resolveChatBtn" title="Resolve and close">
+                                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>
+                                        Resolve
+                                    </button>
+                                    <button class="desk-btn-plain" id="toggleDetailsBtn" title="Toggle context rail">
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+                                        Details
+                                    </button>
+                                </div>
+                            </div>
+
+                            <!-- Merged card: conversation thread + composer -->
+                            <div class="desk-merged-card">
+                                <div class="desk-thread-wrap">
+                                    <div class="chat-messages" id="chatMessages">
+                                        <div class="chat-loading">
+                                            <div class="spinner"></div>
+                                            <span>Loading conversation…</span>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="desk-composer">
+                                    <input type="file" id="chatImageInput" accept="image/jpeg,image/png,image/webp,image/heic" multiple hidden>
+                                    <div id="imagePreviewBar" class="desk-media-strip" style="display:none"></div>
+                                    <div class="desk-composer-actions">
+                                        <button class="desk-attach" id="attachImageBtn" title="Attach up to 5 images">
+                                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                                            <span>Photos</span>
+                                        </button>
+                                        <textarea id="chatInput" class="desk-composer-textarea" placeholder="Type a message…" rows="1"></textarea>
+                                        <button class="desk-btn desk-send-btn" id="sendMessageBtn" title="Send">
+                                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                                            <span>Send</span>
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        </section>
+
+                        <!-- Right rail: 3 collapsible context cards -->
+                        <aside class="desk-context-col" id="detailsPanel">
+                            <div class="desk-context-header">
+                                <span class="desk-context-title">Context</span>
+                                <button class="desk-ctx-btn" id="refreshDetailsBtn" title="Refresh context">
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
+                                </button>
+                                <button class="desk-ctx-btn" id="closeDetailsBtn" title="Close rail">×</button>
+                            </div>
+                            <div class="desk-context-body" id="detailsPanelBody">
+                                <div class="details-placeholder">
+                                    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+                                    <p>Open a ticket to see customer, order and returns context here.</p>
+                                </div>
+                            </div>
+                        </aside>
+                    </div>
                 </div>
-            </div>
-            <div class="details-panel-body" id="detailsPanelBody">
-                <div class="details-placeholder">
-                    <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-                    <p>Open a chat and click "Details" to view customer information</p>
-                </div>
-            </div>
-        </aside>
+            </main>
+        </div>
     </div>
 
-    <!-- Notification badge (floating) -->
+    <!-- Floating unread badge -->
     <span class="notification-badge" id="notificationBadge" style="display: none;">0</span>
 
     <!-- Follow-Up Modal -->
@@ -182,14 +205,14 @@
             <div class="fu-modal-body">
                 <div class="fu-ticket-ref" id="followUpTicketRef">—</div>
                 <label class="fu-label">Remind me on <span class="fu-optional">(optional)</span></label>
-                <input type="datetime-local" id="followUpDateTime" class="fu-input">
+                <input type="datetime-local" id="followUpDateTime" class="desk-input">
                 <label class="fu-label">Note <span class="fu-optional">(optional)</span></label>
-                <textarea id="followUpNote" class="fu-input" rows="3" placeholder="What needs to be done next?"></textarea>
+                <textarea id="followUpNote" class="desk-input" rows="3" placeholder="What needs to be done next?"></textarea>
                 <div class="fu-hint">The ticket stays in the Follow-Up list until you mark it Resolved.</div>
             </div>
             <div class="fu-modal-footer">
-                <button class="btn btn-secondary btn-sm" id="followUpCancelBtn">Cancel</button>
-                <button class="btn btn-primary btn-sm" id="followUpSaveBtn">Mark for Follow-Up</button>
+                <button class="desk-btn desk-btn-sm desk-btn-ghost" id="followUpCancelBtn">Cancel</button>
+                <button class="desk-btn desk-btn-sm" id="followUpSaveBtn">Mark for Follow-Up</button>
             </div>
         </div>
     </div>
@@ -197,6 +220,6 @@
     <!-- Toast -->
     <div id="toast" class="toast"></div>
 
-    <script src="js/main.js?v=24"></script>
+    <script src="js/main.js?v=25"></script>
 </body>
 </html>
