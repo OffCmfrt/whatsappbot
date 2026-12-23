@@ -1,6 +1,7 @@
 const axios = require('axios');
 const zohoService = require('./zohoService');
 const { buildCodPaymentPayload } = require('./zohoTransform');
+const { resolveClearingAccount, announceMappingOnce } = require('./zohoClearingService');
 const { dbAdapter } = require('../database/db');
 
 // ============================================================
@@ -172,6 +173,25 @@ async function supersedeCodRows(orderId, reason) {
 }
 
 /**
+ * The platform the parcel was actually booked with.
+ *
+ * COD money is remitted by the booking platform, not by whichever courier
+ * ended up carrying the box — a Delhivery waybill bought through Shiprocket
+ * settles on Shiprocket's COD cycle. shipments.carrier holds the platform,
+ * courier_name holds the assigned courier, so only carrier answers "who owes
+ * us this cash". Used when a webhook arrives without a carrier string.
+ */
+async function bookingPlatformForOrder(orderId) {
+    const rows = await dbAdapter.query(
+        `SELECT carrier FROM shipments
+         WHERE REGEXP_REPLACE(order_id, '^#', '') = ? AND carrier IS NOT NULL AND carrier <> ''
+         ORDER BY COALESCE(delivered_at, updated_at, created_at) DESC LIMIT 1`,
+        [orderId]
+    ).catch(() => []);
+    return rows[0]?.carrier || '';
+}
+
+/**
  * Handle a COD delivery confirmation from a carrier webhook.
  * Called when Delhivery/Shiprocket confirms delivery + COD collection.
  */
@@ -315,7 +335,21 @@ async function handleCodDelivery(rawOrderId, { amount, carrier, awb, deliveryDat
         }
 
         // Step 3: Record payment in Zoho (customer_id required by Books)
-        const paymentPayload = buildCodPaymentPayload(invoiceId, invoiceAmount, deliveryDate, zohoInvoice.customer_id);
+        //
+        // The deposit account is part of the record, not decoration: without it
+        // Books files the receipt under Undeposited Funds and the COD cycle
+        // (Shiprocket remits, Delhivery remits) can never be matched to a bank
+        // statement. An unmapped carrier is reported, not silently swallowed.
+        announceMappingOnce();
+        const platform = (carrier && carrier !== 'unknown') ? carrier : await bookingPlatformForOrder(orderId);
+        const clearing = resolveClearingAccount({ mode: 'cod', carrier: platform });
+        if (!clearing) {
+            console.warn(`⚠️ Zoho COD: order #${orderId} — no clearing account mapped for carrier "${platform || 'unknown'}", Books will file it under Undeposited Funds`);
+        }
+        const paymentPayload = buildCodPaymentPayload(invoiceId, invoiceAmount, deliveryDate, zohoInvoice.customer_id, {
+            accountId: clearing?.accountId,
+            description: `COD Payment received via ${platform || 'carrier'}${clearing ? ` → ${clearing.label}` : ''}`
+        });
         const payment = await zohoService.recordPayment(paymentPayload);
 
         // Step 4: Update COD log — with the amount actually applied, so the
@@ -328,7 +362,7 @@ async function handleCodDelivery(rawOrderId, { amount, carrier, awb, deliveryDat
         // Best-effort: never blocks or fails the Zoho reconciliation.
         await markShopifyPaid(orderId);
 
-        console.log(`✅ Zoho COD: order #${orderId} → payment ${payment?.payment_id || 'recorded'} (₹${invoiceAmount})`);
+        console.log(`✅ Zoho COD: order #${orderId} → payment ${payment?.payment_id || 'recorded'} (₹${invoiceAmount}${clearing ? ` → ${clearing.label}` : ''})`);
         return {
             success: true,
             logId,
@@ -336,6 +370,8 @@ async function handleCodDelivery(rawOrderId, { amount, carrier, awb, deliveryDat
             invoiceNumber: zohoInvoice.invoice_number,
             paymentId: payment?.payment_id,
             amount: invoiceAmount,
+            clearingAccount: clearing?.accountId || null,
+            clearingChannel: clearing?.channel || null,
             openTwins,
             settledTwins
         };
@@ -790,6 +826,7 @@ module.exports = {
     normOrderId,
     invoicesForOrder,
     isCodShopifyOrder,
+    bookingPlatformForOrder,
     countSweepBacklog,
     SWEEP_LIMIT,
     SWEEP_DAILY_BUDGET,

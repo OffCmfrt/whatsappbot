@@ -39,6 +39,7 @@ const fs = require('fs');
 const path = require('path');
 const zohoService = require('../src/services/zohoService');
 const { planRepriceCorrection, zohoLineTotal, buildCodPaymentPayload } = require('../src/services/zohoTransform');
+const { isUndepositedReceipt } = require('../src/services/zohoClearingService');
 const { dbAdapter } = require('../src/database/db');
 
 const r2 = (n) => Math.round((parseFloat(n) || 0) * 100) / 100;
@@ -116,8 +117,14 @@ async function listLivePayments(invoiceId, log) {
 }
 
 function paymentPayloadFor(invoiceId, invoice, amount, seed, label) {
-    const payload = buildCodPaymentPayload(invoiceId, amount, seed && seed.date || invoice.date || new Date().toISOString(), invoice.customer_id);
-    payload.payment_mode = (seed && seed.payment_mode) || 'online';
+    // The gap payment closes a receipt that already exists, so it goes wherever
+    // that receipt went. A seed sitting in Undeposited Funds carries no account
+    // forward — repeating the mistake would just deepen the backlog.
+    const carriedAccount = seed && !isUndepositedReceipt(seed) ? seed.account_id : '';
+    const payload = buildCodPaymentPayload(invoiceId, amount, seed && seed.date || invoice.date || new Date().toISOString(), invoice.customer_id, {
+        paymentMode: (seed && seed.payment_mode) || 'online',
+        accountId: carriedAccount
+    });
     if (seed && seed.reference_number) payload.reference_number = seed.reference_number;
     payload.description = label || (seed && seed.description) || `Prepaid Payment ₹${r2(amount).toFixed(2)}`;
     return payload;

@@ -943,19 +943,29 @@ function toZohoDate(value) {
         : d.toISOString().split('T')[0];
 }
 
-function buildCodPaymentPayload(zohoInvoiceId, amount, paymentDate, customerId) {
+/**
+ * Build a customer-payment payload.
+ *
+ * `options.accountId` is the Books account the money is deposited into. Omit
+ * it and Books files the receipt under Undeposited Funds — correct only while
+ * the cash genuinely has not arrived, wrong for every gateway settlement and
+ * carrier COD remittance this service records. Callers resolve it through
+ * zohoClearingService (prepaid → gateway, COD → booking platform).
+ */
+function buildCodPaymentPayload(zohoInvoiceId, amount, paymentDate, customerId, options = {}) {
     const payload = {
         // Without the invoices array Zoho books the payment as an unused
         // advance and the invoice is never marked paid
         invoices: [{ invoice_id: zohoInvoiceId, amount_applied: amount }],
         amount: amount,
         date: toZohoDate(paymentDate),
-        payment_mode: 'cash',
-        description: 'COD Payment received via carrier'
+        payment_mode: options.paymentMode || 'cash',
+        description: options.description || 'COD Payment received via carrier'
     };
     // Zoho rejects payments without a customer ("Customer field can neither
     // be blank") — taken from the invoice being paid
     if (customerId) payload.customer_id = customerId;
+    if (options.accountId) payload.account_id = options.accountId;
     return payload;
 }
 

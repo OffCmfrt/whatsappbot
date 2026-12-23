@@ -27,6 +27,11 @@ const SCOPES = [
     'ZohoBooks.customerpayments.ALL',
     'ZohoBooks.contacts.ALL',
     'ZohoBooks.settings.ALL',
+    // Chart of accounts. Without this the token can write a payment into an
+    // account but cannot read the account list, so a deposit account id has to
+    // be copied out of the Books UI by hand. Scope name is verbatim from the
+    // official Chart of Accounts doc — it is "accountants", not "accounts".
+    'ZohoBooks.accountants.READ',
     // Zoho Inventory — items + stock adjustments
     'ZohoInventory.items.READ',
     'ZohoInventory.items.CREATE',

@@ -1,5 +1,6 @@
 const zohoService = require('./zohoService');
 const { buildZohoInvoicePayload, buildCodPaymentPayload, zohoLineTotal, planRepriceCorrection } = require('./zohoTransform');
+const { resolveClearingAccount, resolveCouponSettlementAccount, announceMappingOnce, orderGatewayText } = require('./zohoClearingService');
 const { createItemResolver } = require('./zohoItemResolver');
 const { dbAdapter } = require('../database/db');
 const { caches } = require('../utils/cache');
@@ -386,19 +387,38 @@ async function syncOrderToZoho(shopifyOrder, { repairMissingInvoice = false } = 
                     const paidInvoice = await zohoService.getInvoice(zohoInvoice.invoice_id);
                     const paidAmount = parseFloat(paidInvoice?.total || shopifyOrder.total_price || 0);
                     if (paidAmount > 0) {
+                        announceMappingOnce();
+                        // Which ledger the money actually sits in. A payment with
+                        // no account_id is filed under Undeposited Funds, so an
+                        // Easebuzz settlement and a Razorpay settlement and a
+                        // coupon write-off all look identical there and none of
+                        // them can be tied back to a bank statement.
+                        const gatewayText = orderGatewayText(shopifyOrder);
+                        const clearing = isFullCoupon
+                            ? resolveCouponSettlementAccount()
+                            : resolveClearingAccount({ mode: 'prepaid', gateway: gatewayText });
+                        if (!clearing && !isFullCoupon) {
+                            // A coupon settlement without its own account is the
+                            // intended state — no gateway cash moved, so nothing
+                            // is missing. Only a real gateway deserves a warning.
+                            console.warn(`⚠️ Zoho sync #${orderId}: no clearing account mapped for gateway "${gatewayText.trim() || 'unknown'}" — Books will hold this receipt in Undeposited Funds`);
+                        }
                         const paymentPayload = buildCodPaymentPayload(
                             zohoInvoice.invoice_id,
                             paidAmount,
                             shopifyOrder.created_at || new Date().toISOString(),
-                            paidInvoice?.customer_id || zohoCustomer?.contact_id
+                            paidInvoice?.customer_id || zohoCustomer?.contact_id,
+                            {
+                                // Payment mode has to match the actual gateway
+                                paymentMode: 'online',
+                                accountId: clearing?.accountId,
+                                description: isFullCoupon
+                                    ? `Return Coupon Settlement — ${(shopifyOrder.discount_codes || [])[0]?.code || 'coupon'}`
+                                    : `Prepaid Payment — ${((shopifyOrder.payment_gateway_names || []).join('/') || 'online')}`
+                            }
                         );
-                        // Override payment mode to match the actual gateway
-                        paymentPayload.payment_mode = 'online';
-                        paymentPayload.description = isFullCoupon
-                            ? `Return Coupon Settlement — ${(shopifyOrder.discount_codes || [])[0]?.code || 'coupon'}`
-                            : `Prepaid Payment — ${((shopifyOrder.payment_gateway_names || []).join('/') || 'online')}`;
                         const payment = await zohoService.recordPayment(paymentPayload);
-                        console.log(`✅ Zoho sync #${orderId}: ${isFullCoupon ? 'coupon settlement' : 'prepaid payment'} recorded ${payment?.payment_id || ''} (₹${paidAmount})`);
+                        console.log(`✅ Zoho sync #${orderId}: ${isFullCoupon ? 'coupon settlement' : 'prepaid payment'} recorded ${payment?.payment_id || ''} (₹${paidAmount}${clearing ? ` → ${clearing.label}` : ''})`);
                     }
                 }
             } catch (payErr) {

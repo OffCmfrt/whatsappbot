@@ -10,6 +10,7 @@ const {
 } = require('./zohoTransform');
 const { createItemResolver } = require('./zohoItemResolver');
 const { taxFromInvoiceLine, extractSizeFromTitle } = require('./zohoTransform');
+const { resolveClearingAccount, isUndepositedReceipt, orderGatewayText, COD_TEXT } = require('./zohoClearingService');
 const { dbAdapter } = require('../database/db');
 
 // One resolver per process. A catalog miss costs up to three Zoho searches, so
@@ -975,13 +976,23 @@ async function moveExchangePayments({ originalInvoice, replacementInvoice, credi
     const newTarget = Math.min(round(paid - oldTarget), Math.max(0, replacementDue));
 
     const sample = movable[0];
+    // The money follows the goods, and so does the ledger it was deposited in:
+    // a receipt already sitting in a gateway clearing account must be
+    // re-recorded into that same account. Only a receipt with no account of
+    // its own — the Undeposited Funds backlog this flow used to create — gets
+    // its channel resolved from the order.
+    let depositAccount = isUndepositedReceipt(sample) ? '' : sample.account_id;
+    if (!depositAccount) {
+        depositAccount = (await clearingForOrder(originalInvoice.reference_number))?.accountId || '';
+    }
     const recordOn = (targetInvoiceId, amount, description) => zohoService.recordPayment({
         customer_id: sample.customer_id || originalInvoice.customer_id,
         amount,
         date: sample.date || new Date().toISOString().split('T')[0],
         payment_mode: sample.payment_mode || 'cash',
         invoices: [{ invoice_id: targetInvoiceId, amount_applied: amount }],
-        description
+        description,
+        ...(depositAccount ? { account_id: depositAccount } : {})
     });
 
     const deleted = [];
@@ -1025,6 +1036,39 @@ async function moveExchangePayments({ originalInvoice, replacementInvoice, credi
 }
 
 /**
+ * Which Books account should a receipt for this order sit in?
+ *
+ * The sync payload is the only place the gateway survives once the Shopify
+ * order is out of reach, so the channel is read from zoho_sync_log. COD needs
+ * the booking platform as well, which lives on shipments.carrier. Nothing here
+ * is fatal — an order with no recorded payload simply gets no account and
+ * Books holds the receipt in Undeposited Funds, exactly as before.
+ */
+async function clearingForOrder(rawOrderId) {
+    const key = String(rawOrderId || '').replace(/^#/, '').trim();
+    if (!key) return null;
+    let gateway = '';
+    try {
+        const rows = await dbAdapter.query(
+            `SELECT original_payload FROM zoho_sync_log WHERE shopify_order_id = ? ORDER BY created_at DESC LIMIT 1`,
+            [key]
+        );
+        const payload = rows[0]?.original_payload;
+        if (payload) {
+            const o = typeof payload === 'string' ? JSON.parse(payload) : payload;
+            gateway = orderGatewayText(o);
+        }
+    } catch (e) {
+        return null;
+    }
+    if (COD_TEXT.test(gateway)) {
+        const carrier = await zohoCodService.bookingPlatformForOrder(key).catch(() => '');
+        return resolveClearingAccount({ mode: 'cod', carrier, gateway });
+    }
+    return resolveClearingAccount({ mode: 'prepaid', gateway });
+}
+
+/**
  * Was this order actually paid? The Zoho documents cannot answer that once a
  * cleanup flow has deleted the payment, so ask the source that recorded the
  * order: the Shopify payload in the sync log.
@@ -1058,7 +1102,7 @@ async function orderPaidFromSyncLog(orderId) {
  * Unpaid (COD) orders are deliberately left alone: their money is still to be
  * collected, so the warning says so instead of inventing a receipt.
  */
-async function settleReplacementInvoice({ replacementInvoiceId, creditNoteTotal = 0, orderPaid = false, orderId = '', paymentMode = 'cash' }) {
+async function settleReplacementInvoice({ replacementInvoiceId, creditNoteTotal = 0, orderPaid = false, orderId = '', paymentMode = 'cash', gateway = '' }) {
     const out = { settled: 0, balance: 0, warnings: [] };
     if (!replacementInvoiceId) return out;
 
@@ -1084,16 +1128,24 @@ async function settleReplacementInvoice({ replacementInvoiceId, creditNoteTotal 
     if (!(amount > 0)) return out;
 
     try {
+        // Same rule as every other receipt: name the account the money is in,
+        // or Books parks it in Undeposited Funds. A caller holding the live
+        // Shopify order passes its gateway; otherwise read it off the sync log.
+        const clearing = gateway
+            ? resolveClearingAccount({ mode: paymentMode === 'cash' ? 'cod' : 'prepaid', gateway })
+            : await clearingForOrder(orderId);
         await zohoService.recordPayment({
             customer_id: invoice.customer_id,
             amount,
             date: new Date().toISOString().split('T')[0],
             payment_mode: paymentMode,
             invoices: [{ invoice_id: replacementInvoiceId, amount_applied: amount }],
-            description: `Exchange: settles the replacement invoice (order #${String(orderId).replace(/^#/, '')})`
+            description: `Exchange: settles the replacement invoice (order #${String(orderId).replace(/^#/, '')})`,
+            ...(clearing?.accountId ? { account_id: clearing.accountId } : {})
         });
         out.settled = amount;
-        console.log(`✅ Zoho exchange: replacement invoice ${invoice.invoice_number || replacementInvoiceId} settled with ₹${amount} (the customer already paid for the replacement)`);
+        out.clearingAccount = clearing?.accountId || null;
+        console.log(`✅ Zoho exchange: replacement invoice ${invoice.invoice_number || replacementInvoiceId} settled with ₹${amount}${clearing?.label ? ` → ${clearing.label}` : ''} (the customer already paid for the replacement)`);
     } catch (e) {
         out.warnings.push(`₹${amount} could not be recorded on the replacement invoice: ${e.message}`);
     }
@@ -2348,7 +2400,8 @@ async function handleExchange(shopifyOrder, originalItems, exchangedItems) {
                         || await orderPaidFromSyncLog(orderId),
                     orderId,
                     // Mirror the sync path: a gateway order is not a cash receipt.
-                    paymentMode: (shopifyOrder?.payment_gateway_names || []).length ? 'online' : 'cash'
+                    paymentMode: (shopifyOrder?.payment_gateway_names || []).length ? 'online' : 'cash',
+                    gateway: (shopifyOrder?.payment_gateway_names || []).join(' ')
                 });
                 for (const warning of paymentSettle.warnings) {
                     console.warn(`⚠️ Zoho exchange: order #${orderId} — ${warning}`);

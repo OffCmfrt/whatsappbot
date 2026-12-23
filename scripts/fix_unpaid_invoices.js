@@ -21,6 +21,8 @@ const axios = require('axios');
 
 const zohoService = require('../src/services/zohoService');
 const { buildCodPaymentPayload } = require('../src/services/zohoTransform');
+const { resolveClearingAccount, orderGatewayText } = require('../src/services/zohoClearingService');
+const { bookingPlatformForOrder } = require('../src/services/zohoCodService');
 const { dbAdapter } = require('../src/database/db');
 
 // ── CLI args ──────────────────────────────────────────────
@@ -198,11 +200,20 @@ async function main() {
         }
 
         try {
-            const payload = buildCodPaymentPayload(invoiceId, payAmount, paymentDate, customerId);
-            payload.payment_mode = paymentMode;
-            payload.description = paymentMode === 'online'
-                ? `Prepaid Payment — ${((shopifyOrder.payment_gateway_names || []).join('/') || 'online')} (backfill)`
-                : `COD Payment (backfill)`;
+            // Same clearing-account rule as the live flows: a backfilled receipt
+            // has to land in the ledger the automated ones do, or the
+            // Undeposited Funds pile just keeps growing.
+            const gatewayText = orderGatewayText(shopifyOrder);
+            const clearing = paymentMode === 'online'
+                ? resolveClearingAccount({ mode: 'prepaid', gateway: gatewayText })
+                : resolveClearingAccount({ mode: 'cod', carrier: await bookingPlatformForOrder(orderNum) });
+            const payload = buildCodPaymentPayload(invoiceId, payAmount, paymentDate, customerId, {
+                paymentMode,
+                accountId: clearing?.accountId,
+                description: paymentMode === 'online'
+                    ? `Prepaid Payment — ${(gatewayText.replace(/\s+/g, '/') || 'online')} (backfill)`
+                    : `COD Payment (backfill)${clearing ? ` → ${clearing.label}` : ''}`
+            });
 
             const payment = await zohoService.recordPayment(payload);
             log(`    ✅ payment ${payment?.payment_id || 'recorded'}`);

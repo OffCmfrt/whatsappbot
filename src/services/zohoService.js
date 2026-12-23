@@ -426,8 +426,35 @@ async function updateInvoice(invoiceId, invoicePayload, reason) {
 
 async function recordPayment(paymentPayload) {
     const url = `${BOOKS_BASE()}/customerpayments`;
-    const result = await zohoRequest('post', url, paymentPayload);
-    return result.payment;
+    try {
+        const result = await zohoRequest('post', url, paymentPayload);
+        return result.payment;
+    } catch (err) {
+        // A deposit account this org does not have (typo, an account merged
+        // away, a scope change) must not cost the order its reconciliation.
+        // "Invoice unpaid" is what the operator sees as broken; "invoice paid
+        // but sitting in Undeposited Funds" is the old, fixable behaviour.
+        if (paymentPayload && paymentPayload.account_id && isAccountRejection(err)) {
+            const { account_id, ...withoutAccount } = paymentPayload;
+            console.warn(`⚠️ Zoho: account_id ${account_id} rejected (${err.message}) — recording the payment without a deposit account`);
+            const result = await zohoRequest('post', url, withoutAccount);
+            return result.payment;
+        }
+        throw err;
+    }
+}
+
+/**
+ * Books answers a deposit account it will not accept with a 400 naming the
+ * account — "Invalid account_id", "Account ... does not exist", "You are not
+ * authorized to access the account". Deliberately narrow: a network error must
+ * never trigger the retry, because the original POST may have landed and a
+ * second one would record the money twice.
+ */
+function isAccountRejection(err) {
+    const msg = String((err && err.message) || '');
+    return /account/i.test(msg)
+        && /invalid|not\s+(a\s+)?(valid|found)|does\s+not\s+exist|doesn'?t\s+exist|unauthoriz|not\s+authorized|permission|restricted/i.test(msg);
 }
 
 async function getPayments(invoiceId, invoiceNumber = null) {

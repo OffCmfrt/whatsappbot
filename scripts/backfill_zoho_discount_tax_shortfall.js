@@ -30,6 +30,7 @@ require('dotenv').config();
 const { dbAdapter } = require('../src/database/db');
 const zohoService = require('../src/services/zohoService');
 const { buildCodPaymentPayload } = require('../src/services/zohoTransform');
+const { resolveClearingAccount, orderGatewayText } = require('../src/services/zohoClearingService');
 
 const args = process.argv.slice(2);
 const APPLY = args.includes('--apply');
@@ -204,10 +205,18 @@ async function applyFix(log, res) {
     //    the ₹delta payment needs re-recording (a re-run sees delta 0 and skips).
     let paymentFailed = null;
     if (wasPaid) {
+        // The shortfall payment tops up a receipt that already cleared, so it
+        // belongs in the same clearing account the order's gateway uses —
+        // otherwise Books files it under Undeposited Funds like every
+        // payment this middleware used to write.
+        const payloadOrder = parsePayload(log.original_payload) || {};
+        const clearing = resolveClearingAccount({
+            gateway: orderGatewayText(payloadOrder)
+        });
         const payload = buildCodPaymentPayload(
-            log.zoho_invoice_id, delta, invoice.date || new Date().toISOString(), invoice.customer_id
+            log.zoho_invoice_id, delta, invoice.date || new Date().toISOString(), invoice.customer_id,
+            { paymentMode: 'online', accountId: clearing?.accountId }
         );
-        payload.payment_mode = 'online';
         payload.description = 'Adjustment payment — tax-on-discount shortfall backfill';
         try {
             await zohoService.recordPayment(payload);

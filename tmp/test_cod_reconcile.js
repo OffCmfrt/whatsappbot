@@ -214,7 +214,7 @@ zohoService.recordPayment = async (payload) => {
     if (inv.status === 'void') throw new Error('400: cannot pay a void invoice');
     const amount = parseFloat(payload.amount);
     if (amount > parseFloat(inv.balance) + 0.01) throw new Error('400: amount more than balance due');
-    const payment = { payment_id: `PAY-${paymentsRecorded.length + 1}`, invoice_id: inv.invoice_id, amount, payment_mode: payload.payment_mode };
+    const payment = { payment_id: `PAY-${paymentsRecorded.length + 1}`, invoice_id: inv.invoice_id, amount, payment_mode: payload.payment_mode, account_id: payload.account_id, description: payload.description };
     paymentsRecorded.push(payment);
     inv.balance = 0;
     inv.status = 'paid';
@@ -500,6 +500,105 @@ async function main() {
     check('the owed document shows up in wouldPay', stats.wouldPay.length === 1 && stats.wouldPay[0].amount === 1298, JSON.stringify(stats.wouldPay));
     check('the settled sibling raises the double-count flag',
         stats.doubleCountRisk.length === 1 && stats.doubleCountRisk[0].settled[0] === 'OFF/26-27/INV-BOOKED', JSON.stringify(stats.doubleCountRisk));
+
+    // -------------------------- 16. which ledger the money lands in
+    console.log('\n16. a payment names the clearing account it was deposited into');
+    // Nothing above sets these, which is also the proof that an unconfigured
+    // deployment still reconciles (it just keeps the old Undeposited Funds home).
+    process.env.ZOHO_DELHIVERY_COD_CLEARING_ACCOUNT_ID = 'ACC-DELH';
+    process.env.ZOHO_SHIPROCKET_COD_CLEARING_ACCOUNT_ID = 'ACC-SR';
+    process.env.ZOHO_EASEBUZZ_CLEARING_ACCOUNT_ID = 'ACC-EZ';
+    process.env.ZOHO_RAZORPAY_CLEARING_ACCOUNT_ID = 'ACC-RZP';
+    const clearing = require(path.join(ROOT, 'src', 'services', 'zohoClearingService'));
+
+    resetWorld();
+    invoice('INV-1', '45272', { balance: 1299 });
+    res = await zohoCodService.handleCodDelivery('45272', { carrier: 'delhivery' });
+    check('a Delhivery COD collection deposits into Delhivery COD Clearing',
+        paymentsRecorded.length === 1 && paymentsRecorded[0].account_id === 'ACC-DELH', JSON.stringify(paymentsRecorded[0]));
+    check('the reconciled row reports the channel', res.clearingChannel === 'delhivery', JSON.stringify(res));
+
+    resetWorld();
+    invoice('INV-2', '47300', { balance: 999 });
+    res = await zohoCodService.handleCodDelivery('47300', { carrier: 'shiprocket', awb: 'DHW-123' });
+    check('a Shiprocket booking settles into Shiprocket COD even on a Delhivery waybill',
+        paymentsRecorded[0].account_id === 'ACC-SR', JSON.stringify(paymentsRecorded[0]));
+
+    resetWorld();
+    invoice('INV-3', '47301', { balance: 749 });
+    shipmentRows = [{ order_id: '47301', status: 'delivered', carrier: 'delhivery', awb: 'AWB-3', delivered_at: new Date(), cod_amount: 749 }];
+    res = await zohoCodService.handleCodDelivery('47301', { carrier: 'unknown' });
+    check('a webhook without a carrier string gets it from the booking row',
+        paymentsRecorded[0].account_id === 'ACC-DELH', JSON.stringify(paymentsRecorded[0]));
+
+    resetWorld();
+    invoice('INV-4', '47302', { balance: 599 });
+    res = await zohoCodService.handleCodDelivery('47302', { carrier: 'ekart' });
+    check('an unmapped carrier still reconciles', res.success === true && codRows[0].payment_status === 'reconciled', JSON.stringify(res));
+    check('and is recorded with no account rather than a guessed one',
+        paymentsRecorded[0].account_id === undefined, JSON.stringify(paymentsRecorded[0]));
+
+    delete process.env.ZOHO_DELHIVERY_COD_CLEARING_ACCOUNT_ID;
+    resetWorld();
+    invoice('INV-5', '47303', { balance: 499 });
+    await zohoCodService.handleCodDelivery('47303', { carrier: 'delhivery' });
+    check('clearing the env falls back to Books\' default, not a broken write',
+        paymentsRecorded[0].account_id === undefined, JSON.stringify(paymentsRecorded[0]));
+    process.env.ZOHO_DELHIVERY_COD_CLEARING_ACCOUNT_ID = 'ACC-DELH';
+
+    console.log('  resolver');
+    check('Easebuzz gateway → Easebuzz clearing',
+        clearing.resolveClearingAccount({ mode: 'prepaid', gateway: 'easebuzz_payment_gateway ' }).accountId === 'ACC-EZ');
+    check('Razorpay gateway → Razorpay settlement',
+        clearing.resolveClearingAccount({ mode: 'prepaid', gateway: 'Razorpay' }).accountId === 'ACC-RZP');
+    check('COD text resolves on the carrier axis, not the gateway axis',
+        clearing.resolveClearingAccount({ gateway: 'Cash On Delivery', carrier: 'shiprocket' }).channel === 'shiprocket');
+    check('an unmapped gateway resolves to nothing',
+        clearing.resolveClearingAccount({ mode: 'prepaid', gateway: 'Gokwik UPI' }) === null);
+
+    // The rail is never in the gateway name on this store: Shopify records the
+    // checkout ("Gokwik UPI") and the processor sits in a note attribute. Shape
+    // copied from live payloads in org 60070763594.
+    const gokwikOrder = {
+        payment_gateway_names: ['Gokwik UPI'],
+        note_attributes: [
+            { name: 'GoKwik_Payment_ID', value: 'KWIK3AYOMSIY2785319MP' },
+            { name: 'Payment_Provider_Name', value: 'easebuzz' },
+            { name: 'Payment_Provider_Payment_ID', value: 'E2612231DEE8BH' },
+            { name: 'Payment_Method', value: 'UPI' },
+            { name: 'Payment_Sub_Method', value: '@okhdfcbank' }
+        ]
+    };
+    check('the gateway text picks up the provider note',
+        /easebuzz/.test(clearing.orderGatewayText(gokwikOrder)), clearing.orderGatewayText(gokwikOrder));
+    check('a Gokwik UPI order settled on Easebuzz resolves to Easebuzz clearing',
+        clearing.resolveClearingAccount({ mode: 'prepaid', gateway: clearing.orderGatewayText(gokwikOrder) }).accountId === 'ACC-EZ');
+    check('the customer instrument stays out of the match',
+        !/@okhdfcbank|KWIK3AYOMSIY/.test(clearing.orderGatewayText(gokwikOrder)), clearing.orderGatewayText(gokwikOrder));
+    check('cash_on_delivery is COD, because \\b does not hold before an underscore',
+        clearing.COD_TEXT.test('cash_on_delivery'));
+    check('so an underscored COD string resolves on the carrier axis',
+        clearing.resolveClearingAccount({ gateway: 'cash_on_delivery', carrier: 'delhivery' }).channel === 'delhivery');
+    process.env.ZOHO_PAYMENT_ACCOUNT_MAP = '{"gokwik":"ACC-GOK"}';
+    check('ZOHO_PAYMENT_ACCOUNT_MAP adds a channel without a code change',
+        clearing.resolveClearingAccount({ mode: 'prepaid', gateway: 'Gokwik UPI' }).accountId === 'ACC-GOK');
+    delete process.env.ZOHO_PAYMENT_ACCOUNT_MAP;
+    process.env.ZOHO_COD_DEFAULT_CLEARING_ACCOUNT_ID = 'ACC-CODDEF';
+    check('an unmatched carrier takes the COD fallback when configured',
+        clearing.resolveClearingAccount({ mode: 'cod', carrier: 'ekart' }).accountId === 'ACC-CODDEF');
+    delete process.env.ZOHO_COD_DEFAULT_CLEARING_ACCOUNT_ID;
+    check('a placeholder env value counts as unset', (() => {
+        process.env.ZOHO_EASEBUZZ_CLEARING_ACCOUNT_ID = 'CHANGE_ME';
+        const out = clearing.resolveClearingAccount({ mode: 'prepaid', gateway: 'easebuzz' });
+        process.env.ZOHO_EASEBUZZ_CLEARING_ACCOUNT_ID = 'ACC-EZ';
+        return out === null;
+    })());
+    check('a coupon settlement never borrows a gateway account',
+        clearing.resolveCouponSettlementAccount() === null);
+    check('an Undeposited Funds receipt is recognised by name',
+        clearing.isUndepositedReceipt({ account_id: '3806639000000000456', account_name: 'Undeposited Funds' }) === true);
+    check('a cleared receipt is not',
+        clearing.isUndepositedReceipt({ account_id: 'ACC-EZ', account_name: 'Easebuzz Clearing Account' }) === false);
 
     // ---------------------------------------------------------- summary
     console.log(`\n================ ${passed} passed, ${failedChecks} failed ================`);
