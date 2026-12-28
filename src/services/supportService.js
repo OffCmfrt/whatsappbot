@@ -801,7 +801,9 @@ async function getTicketByNumber(ticketNumber) {
 // Existing OPEN ticket for an order (one open ticket per order rule)
 async function openTicketForOrder(orderId) {
     const rows = await dbAdapter.query(
-        "SELECT * FROM support_tickets WHERE order_id = ? AND status <> 'closed' ORDER BY created_at DESC LIMIT 1",
+        // 'resolved' counts as done here too, so a portal-resolved ticket never
+        // blocks raising a fresh one against the same order.
+        "SELECT * FROM support_tickets WHERE order_id = ? AND status NOT IN ('closed','resolved') ORDER BY created_at DESC LIMIT 1",
         [String(orderId)]
     );
     return rows[0] || null;
@@ -1185,7 +1187,12 @@ async function deskQueryTickets(filters = {}) {
     const ch = filters.channel === 'all' ? null : (filters.channel || 'website');
     if (ch === 'website') { conditions.push(DESK_WEBSITE_COND); }
     else if (ch) { conditions.push('channel = ?'); params.push(ch); }
-    if (filters.status && filters.status !== 'all') { conditions.push('status = ?'); params.push(filters.status); }
+    // 'resolved' (team-portal vocabulary) and 'closed' (desk vocabulary) are the
+    // same done state, so the CLOSED queue must surface both.
+    if (filters.status && filters.status !== 'all') {
+        if (filters.status === 'closed') { conditions.push("status IN ('closed','resolved')"); }
+        else { conditions.push('status = ?'); params.push(filters.status); }
+    }
     if (filters.team) { conditions.push('team = ?'); params.push(filters.team); }
     if (filters.priority) { conditions.push('priority = ?'); params.push(filters.priority); }
     if (filters.reason) { conditions.push('reason = ?'); params.push(filters.reason); }
@@ -1196,10 +1203,12 @@ async function deskQueryTickets(filters = {}) {
     }
     const where = conditions.length ? 'WHERE ' + conditions.join(' AND ') : '';
 
+    // Non-done queues are ordered strictly by when the ticket was created, oldest at
+    // the top (no priority pin, no last-activity tiebreak). The CLOSED queue - which
+    // already unions portal 'resolved' - keeps its most-recently-resolved-first order.
     let order;
-    if (filters.status === 'awaiting') order = 'last_customer_at ASC NULLS LAST';
-    else if (filters.status === 'closed') order = 'resolution_at DESC NULLS LAST';
-    else order = "CASE WHEN priority = 'high' THEN 0 ELSE 1 END ASC, last_customer_at ASC NULLS LAST";
+    if (filters.status === 'closed') order = 'resolution_at DESC NULLS LAST';
+    else order = 'created_at ASC, id ASC';
 
     return await dbAdapter.query(
         `SELECT ${QUEUE_COLS} FROM support_tickets ${where} ORDER BY ${order} LIMIT 200`,
@@ -1222,7 +1231,7 @@ async function deskStatsAgg(slaCfg = {}, channel = 'website', requestPairs = [])
     const pairs = (requestPairs || []).filter(p => Array.isArray(p) && p.length === 2);
     let requestsExpr = '0';
     if (pairs.length) {
-        requestsExpr = `COUNT(*) FILTER (WHERE status <> 'closed' AND (reason, sub) IN (${pairs.map(() => '(?, ?)').join(', ')}))`;
+        requestsExpr = `COUNT(*) FILTER (WHERE status NOT IN ('closed','resolved') AND (reason, sub) IN (${pairs.map(() => '(?, ?)').join(', ')}))`;
         pairs.forEach(p => params.push(p[0], p[1]));
     }
 
@@ -1243,7 +1252,7 @@ async function deskStatsAgg(slaCfg = {}, channel = 'website', requestPairs = [])
                     + make_interval(hours => CASE WHEN priority = 'high' THEN ?::int ELSE ?::int END)
                     < now())::int AS sla,
             ${requestsExpr}::int AS requests,
-            COUNT(*) FILTER (WHERE status = 'closed' AND resolution_at >= ?::timestamp)::int AS closed_today,
+            COUNT(*) FILTER (WHERE status IN ('closed','resolved') AND resolution_at >= ?::timestamp)::int AS closed_today,
             ROUND(AVG(csat) FILTER (WHERE csat > 0), 1)::float AS avg_csat
          FROM support_tickets ${conditions.length ? 'WHERE ' + conditions.join(' AND ') : ''}`,
         params

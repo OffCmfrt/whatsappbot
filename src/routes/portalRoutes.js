@@ -257,7 +257,7 @@ router.get('/:slug/chat/:phone', verifyPortalToken, async (req, res) => {
         // phone param is the raw IG user ID for Instagram, or phone number for WhatsApp.
         const igTicket = await dbAdapter.query(
             `SELECT channel, ig_user_id FROM support_tickets 
-             WHERE ig_user_id = ? AND status != 'resolved'
+             WHERE ig_user_id = ? AND status NOT IN ('resolved','closed')
              ORDER BY created_at DESC LIMIT 1`,
             [phone]
         );
@@ -414,7 +414,7 @@ router.post('/:slug/chat/send', verifyPortalToken, async (req, res) => {
         // Check if this is an Instagram ticket
         const ticketRows = await dbAdapter.query(
             `SELECT channel, ig_user_id FROM support_tickets 
-             WHERE customer_phone = ? AND status != 'resolved'
+             WHERE customer_phone = ? AND status NOT IN ('resolved','closed')
              ORDER BY created_at DESC LIMIT 1`,
             [phone]
         );
@@ -1087,8 +1087,8 @@ router.post('/:slug/chat/send-image', verifyPortalToken, upload.single('image'),
 
         // Save attachment record
         const ticketRows = await dbAdapter.query(
-            'SELECT id FROM support_tickets WHERE customer_phone = ? AND status != ? ORDER BY created_at DESC LIMIT 1',
-            [phone, 'closed']
+            'SELECT id FROM support_tickets WHERE customer_phone = ? AND status NOT IN (?, ?) ORDER BY created_at DESC LIMIT 1',
+            [phone, 'closed', 'resolved']
         );
         await mediaService.saveAttachment({
             ticketId: ticketRows?.[0]?.id || null,
@@ -1142,8 +1142,8 @@ router.post('/:slug/chat/send-file', verifyPortalToken, upload.single('file'), a
 
         // Save attachment record
         const ticketRows = await dbAdapter.query(
-            'SELECT id FROM support_tickets WHERE customer_phone = ? AND status != ? ORDER BY created_at DESC LIMIT 1',
-            [phone, 'closed']
+            'SELECT id FROM support_tickets WHERE customer_phone = ? AND status NOT IN (?, ?) ORDER BY created_at DESC LIMIT 1',
+            [phone, 'closed', 'resolved']
         );
         await mediaService.saveAttachment({
             ticketId: ticketRows?.[0]?.id || null,
@@ -1242,7 +1242,7 @@ router.post('/:slug/chat/send-media', verifyPortalToken, async (req, res) => {
         // Resolve the ticket's channel + identity.
         const ticketRows = await dbAdapter.query(
             `SELECT id, ticket_number, channel, ig_user_id FROM support_tickets
-             WHERE customer_phone = ? AND status != 'resolved'
+             WHERE customer_phone = ? AND status NOT IN ('resolved','closed')
              ORDER BY created_at DESC LIMIT 1`,
             [phone]
         );

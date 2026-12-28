@@ -405,7 +405,13 @@ function getFilteredTickets() {
                 return ta - tb;
             });
     } else if (statusFilter) {
-        filtered = filtered.filter(t => t.status === statusFilter);
+        // 'resolved' (portal vocabulary) and 'closed' (desk vocabulary) are the same
+        // done state, so the Resolved tab must surface tickets closed from either.
+        if (statusFilter === 'resolved') {
+            filtered = filtered.filter(t => t.status === 'resolved' || t.status === 'closed');
+        } else {
+            filtered = filtered.filter(t => t.status === statusFilter);
+        }
     }
     if (search) filtered = filtered.filter(t =>
         (t.ticket_number || '').toLowerCase().includes(search) ||
@@ -413,6 +419,15 @@ function getFilteredTickets() {
         (t.customer_phone || '').toLowerCase().includes(search) ||
         (t.message || '').toLowerCase().includes(search)
     );
+    // Oldest-created-first for the active queues; the Resolved/closed done bucket
+    // stays most-recent-first. The dedicated Follow-Up view keeps its due-soonest sort.
+    if (!followUpOnly) {
+        filtered = filtered.slice().sort((a, b) => {
+            const ta = new Date(a.created_at || 0).getTime();
+            const tb = new Date(b.created_at || 0).getTime();
+            return statusFilter === 'resolved' ? tb - ta : ta - tb;
+        });
+    }
     return filtered;
 }
 
@@ -1241,7 +1256,7 @@ function openFollowUpModal() {
     if (!activeChatId) { showToast('Open a chat first', 'error'); return; }
     const chat = openChats.get(String(activeChatId));
     if (!chat) return;
-    if (chat.ticket.status === 'resolved') { showToast('Ticket is already resolved', 'error'); return; }
+    if (chat.ticket.status === 'resolved' || chat.ticket.status === 'closed') { showToast('Ticket is already resolved', 'error'); return; }
     followUpTicketId = chat.ticket.id;
 
     document.getElementById('followUpTicketRef').textContent =
