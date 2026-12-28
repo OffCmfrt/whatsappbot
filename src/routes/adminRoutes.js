@@ -1669,7 +1669,10 @@ router.get('/support-tickets', verifyToken, async (req, res) => {
         const conditions = [];
         const params = [];
 
-        if (status) {
+        if (status === 'resolved' || status === 'closed') {
+            // Desk stores 'closed', team portal stores 'resolved' - same done state.
+            conditions.push("status IN ('resolved','closed')");
+        } else if (status) {
             conditions.push('status = ?');
             params.push(status);
         }
@@ -1756,7 +1759,7 @@ router.get('/support-tickets', verifyToken, async (req, res) => {
         const statsSql = `SELECT COUNT(*)::int AS total,
                 COUNT(*) FILTER (WHERE is_read = false)::int AS unread,
                 COUNT(*) FILTER (WHERE status = 'open')::int AS open,
-                COUNT(*) FILTER (WHERE status = 'resolved')::int AS resolved,
+                COUNT(*) FILTER (WHERE status IN ('resolved','closed'))::int AS resolved,
                 COUNT(*) FILTER (WHERE status = 'follow_up')::int AS follow_up,
                 COUNT(*) FILTER (WHERE ${urgentClauseLiteral || 'false'})::int AS urgent
             FROM support_tickets${whereSql}`;
@@ -1829,7 +1832,8 @@ router.get('/support-tickets/export', verifyToken, requirePermission('export'), 
         const conditions = [];
         const params = [];
 
-        if (status) { conditions.push('t.status = ?'); params.push(status); }
+        if (status === 'resolved' || status === 'closed') { conditions.push("t.status IN ('resolved','closed')"); }
+        else if (status) { conditions.push('t.status = ?'); params.push(status); }
         [...istRangeClauses('t.created_at', date_from, date_to),
          ...istTimeClauses('t.created_at', time_from, time_to)].forEach(c => {
             conditions.push(c.clause);

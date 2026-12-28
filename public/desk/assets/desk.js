@@ -232,7 +232,7 @@
         if (document.hidden || !S.token) return;
         if (!S.selectedId || !S.detail || !S.detail.ticket) return;
         var t = S.detail.ticket;
-        if (t.status === 'closed') return;
+        if (t.status === 'closed' || t.status === 'resolved') return;
         refreshThread(t.id);
       }, 15000);
     });
@@ -1112,7 +1112,7 @@
       }
     });
 
-    if (t.status === 'closed' && t.resolution_label) {
+    if ((t.status === 'closed' || t.status === 'resolved') && t.resolution_label) {
       threadHtml += '<div class="desk-ev desk-ev-closed">'
         + '<strong>Ticket Resolved:</strong> ' + esc(t.resolution_label) + ' &middot; ' + fmtTime(t.resolution_at)
         + (t.csat ? ' &middot; <span class="desk-csat-stars">&#9733;&#9733;&#9733;&#9733;&#9733;</span> Rated ' + t.csat + '/5' : '')
@@ -1135,7 +1135,7 @@
 
     // Composer (only when not closed)
     var composerHtml = '';
-    if (t.status !== 'closed') {
+    if (t.status !== 'closed' && t.status !== 'resolved') {
       var canned = S.settings.canned.filter(function (c) { return !c.mode || c.mode === S.composer.mode; });
       var placeholder = S.composer.mode === 'note'
         ? 'Write a private internal note for the team (never sent to customer)\u2026'

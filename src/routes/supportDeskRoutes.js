@@ -448,7 +448,7 @@ router.post('/tickets/:id/resolve', async (req, res) => {
     try {
         const t = await Support.getTicket(req.params.id);
         if (!t) return res.status(404).json({ error: 'Ticket not found' });
-        if (t.status === 'closed') return res.status(400).json({ error: 'Ticket is already closed' });
+        if (t.status === 'closed' || t.status === 'resolved') return res.status(400).json({ error: 'Ticket is already closed' });
         const b = req.body || {};
         const templates = (await Support.getSetting('resolution_templates')) || {};
         const order = await Support.getOrderByNumber(t.order_id, t.customer_phone);
