@@ -1261,6 +1261,48 @@
     };
     const sortTh = (label, key) => `<th class="ict-th" data-sr="sort" data-key="${key}">${esc(label)}${sortArrow(key)}</th>`;
 
+    /* ── inline reorder point edit ── */
+    function reorderCell(i) {
+        // Reorder point is editable in place: new products used to sit at 0 with no
+        // editor in the hub, so they never showed a threshold and the REORDER pill /
+        // Needs Reorder filter could not see them.
+        return `<td class="ict-num sr-reorder-cell"><input type="number" min="0" step="1" class="sr-reorder-input" data-sr-reorder="${esc(i.sku_key)}" value="${Number(i.reorder_level) || 0}" aria-label="Reorder point for ${esc(i.product_name)} ${esc(i.size)}" title="Reorder point — edit and press Enter to save"></td>`;
+    }
+
+    async function updateReorderLevel(skuKey, rawValue, input) {
+        const item = stockRow(skuKey);
+        const current = item ? (Number(item.reorder_level) || 0) : 0;
+        const next = parseInt(String(rawValue).trim(), 10);
+        if (!Number.isFinite(next) || next < 0 || next === current) {
+            if (input) input.value = current;
+            return;
+        }
+        if (input) input.disabled = true;
+        try {
+            const res = await apiFetch(`/api/admin/inventory/manual/${encodeURIComponent(skuKey)}/reorder-level`, {
+                method: 'PATCH',
+                body: JSON.stringify({ reorder_level: next }),
+            });
+            if (!res || res.success === false) throw new Error((res && res.error) || 'Save failed');
+            const targetKey = (res && res.sku_key) || skuKey;
+            const target = stockRow(targetKey) || stockRow(skuKey);
+            if (target) target.reorder_level = next;
+            // Below Reorder card must follow the edit without a full refetch
+            SR.summary = {
+                ...(SR.summary || {}),
+                reorder_needed: (SR.allInventory || []).filter(i => (Number(i.quantity) || 0) <= (Number(i.reorder_level) || 0)).length,
+            };
+            const main = document.getElementById('srMain');
+            const statVals = main ? main.querySelectorAll('.ict-stat-value') : [];
+            if (statVals.length >= 3) statVals[2].textContent = num(SR.summary.reorder_needed || 0);
+            showToast(`Reorder point for ${item ? `${item.product_name} (${item.size})` : skuKey} set to ${num(next)}`, 'success');
+            renderTable();
+        } catch (e) {
+            if (input) { input.value = current; input.disabled = false; }
+            showToast('Reorder point not saved: ' + e.message, 'error');
+        }
+    }
+
     /* ── render table only (preserves toolbar & input focus) ── */
     function renderTable() {
         const main = document.getElementById('srMain');
@@ -1298,7 +1340,7 @@
                                 <td class="ict-muted">${esc(i.size)}</td>
                                 <td class="ict-mono ict-muted"><code>${esc(i.sku_key)}</code></td>
                                 <td class="ict-num ict-strong ${isZero ? 'ict-critical-text' : needsReorder ? 'ict-tone-attention' : ''}">${num(i.quantity)}</td>
-                                <td class="ict-num ict-muted">${num(i.reorder_level)}</td>
+                                ${reorderCell(i)}
                                 <td>${status}</td>
                                 <td class="ict-muted">${i.updated_at ? fmtDate(i.updated_at) : '—'}</td>
                             </tr>`;
@@ -1380,7 +1422,7 @@
                                     <td class="ict-muted">${esc(i.size)}</td>
                                     <td class="ict-mono ict-muted"><code>${esc(i.sku_key)}</code></td>
                                     <td class="ict-num ict-strong ${isZero ? 'ict-critical-text' : needsReorder ? 'ict-tone-attention' : ''}">${num(i.quantity)}</td>
-                                    <td class="ict-num ict-muted">${num(i.reorder_level)}</td>
+                                    ${reorderCell(i)}
                                     <td>${status}</td>
                                     <td class="ict-muted">${i.updated_at ? fmtDate(i.updated_at) : '—'}</td>
                                 </tr>`;
@@ -1592,6 +1634,14 @@
     document.addEventListener('change', (e) => {
         const view = document.getElementById('inventoryView');
         if (!view || view.style.display === 'none') return;
+
+        // Inline reorder point commit (Enter / blur)
+        const reorderInput = e.target.closest('[data-sr-reorder]');
+        if (reorderInput) {
+            const sku = reorderInput.dataset.srReorder;
+            if (sku) updateReorderLevel(sku, reorderInput.value, reorderInput);
+            return;
+        }
 
         // Bulk projected commit (blur or spinner) — derive the delta, or revert an impossible target
         const projInput = e.target.closest('[data-sr-bulk-proj]');

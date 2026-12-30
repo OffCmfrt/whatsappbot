@@ -5316,6 +5316,17 @@ tr.ict-detail-row td { background: rgba(255,255,255,0.02); padding: 1rem 1.1rem;
 .sr-bulk-projected-input { background: transparent; border-color: rgba(255,255,255,0.12); border-style: dashed; width: 72px; }
 .sr-bulk-proj-hint { display: block; font-size: 0.65rem; color: #ff4757; margin-top: 2px; }
 .sr-bulk-projected-input.sr-reorder { color: #ffa502; }
+
+/* Stock Room inline reorder point editor — reads as a value until touched */
+.sr-reorder-cell { text-align: right; }
+.sr-reorder-input {
+    width: 64px; background: transparent; border: 1px dashed rgba(255,255,255,0.12);
+    color: #ffa502; padding: 0.25rem 0.4rem; border-radius: 4px; font-size: 0.8rem;
+    font-family: 'Inter', sans-serif; text-align: right; box-sizing: border-box;
+}
+.sr-reorder-input:hover { border-color: rgba(255,255,255,0.3); }
+.sr-reorder-input:focus { border-color: #fff; border-style: solid; outline: none; color: #fff; }
+.sr-reorder-input:disabled { opacity: 0.5; }
 .sr-bulk-remove { background: none; border: none; color: rgba(255,255,255,0.3); cursor: pointer; font-size: 1.1rem; padding: 2px 6px; }
 .sr-bulk-remove:hover { color: #ff4757; }
 

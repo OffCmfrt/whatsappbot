@@ -8745,6 +8745,57 @@ router.get('/inventory/manual', verifyToken, async (req, res) => {
     }
 });
 
+// PATCH /api/admin/inventory/manual/:sku_key/reorder-level - set a SKU's reorder point
+// The column was only ever written by the sheet import, so SKUs created by the
+// Shopify sync / bulk-in were stuck at 0 and never flagged REORDER. Operators
+// can now set the threshold inline in the Stock Room.
+router.patch('/inventory/manual/:sku_key/reorder-level', verifyToken, async (req, res) => {
+    try {
+        const skuKey = String(req.params.sku_key || '');
+        const raw = req.body ? req.body.reorder_level : undefined;
+        if (!skuKey) return res.status(400).json({ success: false, error: 'sku_key is required' });
+        if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') {
+            return res.status(400).json({ success: false, error: 'reorder_level is required' });
+        }
+        const reorderLevel = Number(raw);
+        if (!Number.isInteger(reorderLevel) || reorderLevel < 0 || reorderLevel > 100000) {
+            return res.status(400).json({ success: false, error: 'reorder_level must be a whole number between 0 and 100000' });
+        }
+
+        const current = await dbAdapter.query('SELECT * FROM manual_inventory WHERE sku_key = $1', [skuKey]);
+        if (!current.length) return res.status(404).json({ success: false, error: 'SKU not found' });
+
+        // Same identity rule as every other manual_inventory writer: a reorder edit
+        // on a stale duplicate row lands on the row that still tracks the shirt.
+        const dupGuard = require('../services/inventoryDupGuard');
+        const live = await dupGuard.resolveLiveRow(dbAdapter, {
+            productName: current[0].product_name,
+            size: current[0].size,
+            skuKey,
+            currentRow: current[0]
+        });
+        const target = live ? live.row : current[0];
+
+        await dbAdapter.query(
+            'UPDATE manual_inventory SET reorder_level = $1 WHERE sku_key = $2',
+            [reorderLevel, target.sku_key]
+        );
+
+        const { invalidateCache } = require('../utils/cache');
+        invalidateCache();
+
+        res.json({
+            success: true,
+            sku_key: target.sku_key,
+            reorder_level: reorderLevel,
+            ...(String(target.sku_key) !== skuKey ? { redirected_from: skuKey } : {})
+        });
+    } catch (error) {
+        console.error('Reorder level update error:', error);
+        res.status(500).json({ success: false, error: 'Failed to update reorder level' });
+    }
+});
+
 // POST /api/admin/inventory/bulk-in - Bulk inventory-in (add stock to existing quantities)
 router.post('/inventory/bulk-in', verifyToken, async (req, res) => {
     try {
@@ -8767,6 +8818,10 @@ router.post('/inventory/bulk-in', verifyToken, async (req, res) => {
         const results = [];
         const adjustmentRecords = [];
         const timestamp = new Date().toISOString();
+        // New SKUs used to be inserted with reorder_level 0, so they never showed a
+        // reorder point. Inherit the product's / size's threshold on create.
+        const reorderDefaults = require('../services/reorderDefaults');
+        let reorderIndex = null;
 
         for (const item of items) {
             const { sku_key, product_name, size, quantity, category } = item;
@@ -8803,12 +8858,16 @@ router.post('/inventory/bulk-in', verifyToken, async (req, res) => {
                 );
             } else {
                 quantityAfter = quantity;
+                if (!reorderIndex) reorderIndex = await reorderDefaults.loadReorderIndex(dbAdapter);
+                const newReorderLevel = Number(item.reorder_level) > 0
+                    ? Math.round(Number(item.reorder_level))
+                    : reorderDefaults.defaultReorderLevel(reorderIndex, { productName: product_name, size });
                 
                 // Insert new inventory record
                 await dbAdapter.query(
                     `INSERT INTO manual_inventory (product_name, category, size, sku_key, quantity, reorder_level, updated_at)
                      VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-                    [product_name, category || null, size, sku_key, quantity, 0, timestamp]
+                    [product_name, category || null, size, sku_key, quantity, newReorderLevel, timestamp]
                 );
             }
             
@@ -8979,6 +9038,8 @@ router.post('/inventory/sync-from-shopify', verifyToken, async (req, res) => {
         }
 
         const dupGuard = require('../services/inventoryDupGuard');
+        const reorderDefaults = require('../services/reorderDefaults');
+        const reorderIndex = await reorderDefaults.loadReorderIndex(dbAdapter);
         const timestamp = new Date().toISOString();
         const results = [];
         let added = 0;
@@ -9041,11 +9102,13 @@ router.post('/inventory/sync-from-shopify', verifyToken, async (req, res) => {
                     category = 'BUNDLE';
                 }
 
-                // Insert new product into manual_inventory with zero quantity
+                // Insert new product into manual_inventory with zero quantity.
+                // Reorder point comes from the product/size default, not 0.
+                const newReorderLevel = reorderDefaults.defaultReorderLevel(reorderIndex, { productName: product.title, size });
                 await dbAdapter.query(
                     `INSERT INTO manual_inventory (product_name, category, size, sku_key, quantity, reorder_level, updated_at)
                      VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-                    [product.title, category, size, skuKey, 0, 0, timestamp]
+                    [product.title, category, size, skuKey, 0, newReorderLevel, timestamp]
                 );
 
                 // Log the sync as an adjustment
@@ -9410,7 +9473,9 @@ router.post('/inventory/sync', verifyToken, async (req, res) => {
         const timestamp = new Date().toISOString();
 
         // First pass: validate and collect existing SKUs
-        const existingSkus = await dbAdapter.query('SELECT sku_key, product_name, size, quantity, updated_at FROM manual_inventory');
+        const existingSkus = await dbAdapter.query('SELECT sku_key, product_name, size, quantity, reorder_level, updated_at FROM manual_inventory');
+        const reorderDefaults = require('../services/reorderDefaults');
+        const reorderIndex = reorderDefaults.buildReorderIndex(existingSkus);
         const existingSkuSet = new Set(existingSkus.map(r => r.sku_key));
         const incomingSkuSet = new Set(items.map(i => i.sku_key));
         // name+size index of the whole hub, so a key miss can be redirected onto the
@@ -9456,15 +9521,20 @@ router.post('/inventory/sync', verifyToken, async (req, res) => {
 
             if (!dry_run) {
                 if (targetRow) {
+                    // A sheet row without a REORDER value must not wipe the stored point
+                    // back to 0 — pass NULL so COALESCE keeps the current threshold.
                     await dbAdapter.query(
                         'UPDATE manual_inventory SET quantity = $1, category = COALESCE($2, category), reorder_level = COALESCE($3, reorder_level), updated_at = $4 WHERE sku_key = $5',
-                        [quantityAfter, category || null, reorder_level || 0, timestamp, targetKey]
+                        [quantityAfter, category || null, Number(reorder_level) > 0 ? Math.round(Number(reorder_level)) : null, timestamp, targetKey]
                     );
                 } else {
+                    const newReorderLevel = Number(reorder_level) > 0
+                        ? Math.round(Number(reorder_level))
+                        : reorderDefaults.defaultReorderLevel(reorderIndex, { productName: product_name, size });
                     await dbAdapter.query(
                         `INSERT INTO manual_inventory (product_name, category, size, sku_key, quantity, reorder_level, updated_at)
                          VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-                        [product_name, category || null, size, sku_key, quantityAfter, reorder_level || 0, timestamp]
+                        [product_name, category || null, size, sku_key, quantityAfter, newReorderLevel, timestamp]
                     );
                     missing_in_hub.push({ sku_key, product_name, size, quantity: quantityAfter });
                 }

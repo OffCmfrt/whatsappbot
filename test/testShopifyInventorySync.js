@@ -47,7 +47,7 @@ function fakeDb(existingRows = [], allHubRows = []) {
         async query(sql, params = []) {
             executed.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params });
             if (/^SELECT sku_key, quantity FROM manual_inventory/.test(executed[executed.length - 1].sql)) return existingRows;
-            if (/^SELECT sku_key, product_name, size, quantity, updated_at FROM manual_inventory/.test(executed[executed.length - 1].sql)) return allHubRows;
+            if (/^SELECT sku_key, product_name, size, quantity, (reorder_level, )?updated_at FROM manual_inventory/.test(executed[executed.length - 1].sql)) return allHubRows;
             if (/INSERT INTO shopify_inventory_sync_runs/.test(executed[executed.length - 1].sql)) return [{ id: 7 }];
             return [];
         },

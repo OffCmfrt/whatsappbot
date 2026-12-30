@@ -20,6 +20,9 @@
 // hub already tracks, and matching on the key alone turns that into two rows of
 // stock for one garment.
 const { buildTwinIndex, findTwin } = require('./inventoryDupGuard');
+// Reorder point a pulled-in SKU starts with — inserts used to write 0, so products
+// synced from Shopify showed no reorder point in the Stock Room.
+const { buildReorderIndex, defaultReorderLevel } = require('./reorderDefaults');
 
 // Only one push-family job may run at a time — parallel bulk runs stampeded
 // carrier/Zoho APIs before; the limiter serializes anyway, so nothing is lost.
@@ -428,8 +431,10 @@ async function applyPullPlan(db, selected, opts = {}) {
     // the duplicate rows were created — block it and point at the existing row.
     const blocked = [];
     let inserts = adds;
+    let reorderIndex = null;
     if (adds.length > 0) {
-        const hubRows = await db.query('SELECT sku_key, product_name, size, quantity, updated_at FROM manual_inventory');
+        const hubRows = await db.query('SELECT sku_key, product_name, size, quantity, reorder_level, updated_at FROM manual_inventory');
+        reorderIndex = buildReorderIndex(hubRows);
         const twinIndex = buildTwinIndex(hubRows);
         inserts = adds.filter(r => {
             const twin = findTwin(twinIndex, r.product_name, r.size, r.sku_key);
@@ -450,8 +455,9 @@ async function applyPullPlan(db, selected, opts = {}) {
         const values = [];
         const params = [];
         for (const r of chunk) {
-            values.push(`($${params.length + 1}, $${params.length + 2}, $${params.length + 3}, $${params.length + 4}, $${params.length + 5}, 0, $${params.length + 6})`);
-            params.push(r.product_name, r.category || null, r.size || 'FREE', r.sku_key, Number(r.shopify_qty), timestamp);
+            const reorderLevel = defaultReorderLevel(reorderIndex, { productName: r.product_name, size: r.size });
+            values.push(`($${params.length + 1}, $${params.length + 2}, $${params.length + 3}, $${params.length + 4}, $${params.length + 5}, $${params.length + 6}, $${params.length + 7})`);
+            params.push(r.product_name, r.category || null, r.size || 'FREE', r.sku_key, Number(r.shopify_qty), reorderLevel, timestamp);
         }
         try {
             await db.query(
