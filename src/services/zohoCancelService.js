@@ -534,11 +534,37 @@ async function reconcileHubCancelFlags({ queueDepth = 0, force = false } = {}) {
         }
     }
 
+    // Orders cancelled in Shopify whose carrier shipment was also cancelled came
+    // back into the Confirmed tab as shippable because only the flag was written
+    // (the shipment-cancel mirror clears orders.awb but leaves store_shoppers
+    // status alone). Close those hub rows so a void Shopify order can't be
+    // shipped again. Only rows with at least one cancelled shipment and no
+    // live/delivered/RTO parcel are touched — everything else keeps its hub status.
+    let closed = 0;
+    try {
+        const { changes } = await dbAdapter.run(
+            `UPDATE store_shoppers s
+                SET status = 'cancelled',
+                    cancel_reason = COALESCE(s.cancel_reason, 'Cancelled in Shopify'),
+                    updated_at = NOW()
+              WHERE s.shopify_cancelled_at IS NOT NULL
+                AND s.status IN ('confirmed', 'pending', 'edit_details')
+                AND EXISTS (SELECT 1 FROM shipments sh WHERE sh.order_id = s.order_id AND sh.status = 'cancelled')
+                AND NOT EXISTS (SELECT 1 FROM shipments sh WHERE sh.order_id = s.order_id AND sh.status NOT IN ('cancelled', 'failed'))`
+        );
+        closed = changes || 0;
+    } catch (err) {
+        console.warn(`⚠️ Zoho cancel reconcile: could not close hub rows for cancelled shipments: ${err.message}`);
+    }
+    if (closed > 0) {
+        console.log(`🔧 Zoho cancel reconcile: ${closed} hub row(s) moved to cancelled (shipment cancelled + Shopify cancelled)`);
+    }
+
     if (flagged || unqueued.length) {
         console.log(`🔧 Zoho cancel reconcile: ${flagged} hub row(s) flagged from Shopify's cancelled set `
             + `(${ids.length} cancelled, ${queueDepth} already queued, ${unqueued.length} with no hub row)`);
     }
-    return { flagged, unqueued, seen: ids.length };
+    return { flagged, unqueued, closed, seen: ids.length };
 }
 
 /**

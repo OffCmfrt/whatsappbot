@@ -434,6 +434,25 @@ async function syncOrderRowStatus(shipment, newStatus, expectedDelivery, deliver
                 `UPDATE orders SET awb = NULL, courier_name = NULL, tracking_url = NULL, status = 'cancelled_shipment', updated_at = CURRENT_TIMESTAMP WHERE order_id = ? AND awb = ?`,
                 [shipment.order_id, shipment.awb]
             );
+            // If the order itself was cancelled at Shopify (seller cancel → carrier
+            // cancel), it must not drop back into the Confirmed tab as shippable.
+            // The flag is written by the Shopify-cancel reconcile, so its presence
+            // means the channel says the order is void.
+            const flipped = await dbAdapter.query(
+                `UPDATE store_shoppers
+                    SET status = 'cancelled',
+                        cancel_reason = COALESCE(cancel_reason, 'Cancelled in Shopify'),
+                        updated_at = NOW()
+                  WHERE order_id IN (?, ?)
+                    AND shopify_cancelled_at IS NOT NULL
+                    AND status IN ('confirmed', 'pending', 'edit_details')
+                  RETURNING id`,
+                [shipment.order_id, `#${shipment.order_id}`]
+            );
+            if (flipped && flipped.length > 0 && caches && caches.shoppers) {
+                caches.shoppers.clear();
+                console.log(`🗑️ Cache invalidated: shoppers (order ${shipment.order_id} cancelled in Shopify)`);
+            }
         } else if (
             (shipment.status === 'rto' || (shipment.status && shipment.status.startsWith('rto_')) || shipment.status === 'untrackable') &&
             ['shipped', 'in_transit', 'out_for_delivery'].includes(newStatus)
